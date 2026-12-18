@@ -2,6 +2,7 @@ complete -c lla -n "__fish_use_subcommand" -l search -d 'Search file contents wi
 complete -c lla -n "__fish_use_subcommand" -l search-context -d 'Number of context lines to show before and after matches (default: 2)' -r
 complete -c lla -n "__fish_use_subcommand" -s d -l depth -d 'Set the depth for tree listing (default from config)' -r
 complete -c lla -n "__fish_use_subcommand" -l hyperlink -d 'Emit OSC 8 file hyperlinks (always, auto, never)' -r -f -a "{always	,auto	,automatic	,never	}"
+complete -c lla -n "__fish_use_subcommand" -l color -d 'Control ANSI colors. Use always for pipes and previews' -r -f -a "{auto	,always	,never	}"
 complete -c lla -n "__fish_use_subcommand" -s s -l sort -d 'Sort files by name, size, or date' -r -f -a "{name	,size	,date	}"
 complete -c lla -n "__fish_use_subcommand" -s f -l filter -d 'Filter files by name or extension' -r
 complete -c lla -n "__fish_use_subcommand" -l preset -d 'Apply a named filter preset defined in your config' -r
@@ -35,7 +36,7 @@ complete -c lla -n "__fish_use_subcommand" -l dirs -d 'Open the fuzzy finder on 
 complete -c lla -n "__fish_use_subcommand" -l contents -d 'Open the fuzzy finder searching inside files (implies -F)'
 complete -c lla -n "__fish_use_subcommand" -l icons -d 'Show icons for files and directories (overrides config setting)'
 complete -c lla -n "__fish_use_subcommand" -l no-icons -d 'Hide icons for files and directories (overrides config setting)'
-complete -c lla -n "__fish_use_subcommand" -l no-color -d 'Disable all colors in the output'
+complete -c lla -n "__fish_use_subcommand" -l no-color -d 'Disable colors (same as --color never)'
 complete -c lla -n "__fish_use_subcommand" -s r -l sort-reverse -d 'Reverse the sort order'
 complete -c lla -n "__fish_use_subcommand" -l sort-dirs-first -d 'List directories before files (overrides config setting)'
 complete -c lla -n "__fish_use_subcommand" -l no-sort-dirs-first -d 'Do not list directories before files (overrides config setting)'

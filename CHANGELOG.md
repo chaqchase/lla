@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Use `--color always` to keep colors in piped listings and previews such as
+  fzf and Yazi. `--color auto` keeps the default behavior, and `--color never`
+  works like `--no-color` ([#202](https://github.com/chaqchase/lla/issues/202)).
+
 ## [0.9.2] - 2026-11-20
 
 ### Fixed

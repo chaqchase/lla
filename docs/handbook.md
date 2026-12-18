@@ -293,12 +293,17 @@ Formatter columns can be set precisely in `config.toml`; see
 ```bash
 lla --icons
 lla --no-icons
+lla -t -d 1 --color always | cat
 lla --no-color
 lla --hyperlink auto
 lla --hyperlink always
 lla --hyperlink never
 lla theme
 ```
+
+`--color auto` uses the terminal and environment to decide when to show colors.
+Use `--color always` for piped previews and `--color never` or `--no-color` to
+disable colors. If you combine these flags, the last one wins.
 
 OSC 8 hyperlinks are selected automatically by default when terminal support is
 detected. `always` is useful in controlled tests and compatible terminals.

@@ -551,7 +551,7 @@ pub struct ColorState {
 impl ColorState {
     pub fn new(args: &Args) -> Self {
         Self {
-            no_color: args.no_color,
+            no_color: args.color_override == Some(false),
         }
     }
 

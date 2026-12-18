@@ -998,7 +998,7 @@ mod tests {
             recursive_format: false,
             show_icons: false,
             hyperlinks: false,
-            no_color: true,
+            color_override: Some(false),
             sort_by: "name".to_string(),
             sort_reverse: false,
             sort_dirs_first: false,

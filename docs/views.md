@@ -173,9 +173,17 @@ dumped to the terminal.
 | --- | --- |
 | `--icons`, `--no-icons` | Override icon display for one invocation. |
 | `--hyperlink always\|auto\|never` | Control OSC 8 links. |
-| `--no-color` | Disable color output. |
+| `--color auto\|always\|never` | Detect color support (default), force ANSI colors, or disable colors. |
+| `--no-color` | Same as `--color never`. |
 | `--permission-format <format>` | Use `symbolic`, `octal`, `binary`, `verbose`, or `compact`. |
 | `--date-format <format>` | Use a Chrono strftime format for long-view dates. |
+
+Preview tools such as fzf capture output through a pipe, so listings are
+plain by default. Add `--color always` to the preview command to keep colors.
+
+```bash
+fzf --preview 'lla --tree --depth=2 --icons --sort-dirs-first --color always {}'
+```
 
 For selection and ordering, see [Filtering and search](filtering-and-search.md).
 For stable script output, see [Machine output](machine-output.md).

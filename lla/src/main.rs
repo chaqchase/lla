@@ -59,7 +59,10 @@ fn run() -> Result<bool> {
     set_theme(config.get_theme());
 
     let mut args = Args::parse(&config)?;
-    theme::set_no_color(args.no_color);
+    theme::set_no_color(args.color_override == Some(false));
+    if let Some(enabled) = args.color_override {
+        colored::control::set_override(enabled);
+    }
     if args.command.is_none() {
         restore_default_sigpipe();
     }

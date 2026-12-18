@@ -1300,15 +1300,7 @@ impl App {
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
         let pal = self.pal;
         let bold = Style::default().add_modifier(Modifier::BOLD);
-        let mut left = vec![
-            Span::styled("lla scan", bold),
-            Span::styled(format!("  {}", self.scope()), pal.dim()),
-        ];
-        if let Some(volume) = &self.volume {
-            if !volume.label.is_empty() {
-                left.push(Span::styled(format!("  ·  {}", volume.label), pal.dim()));
-            }
-        }
+        let width = area.width as usize;
         let right = match &self.job {
             Some(job) => {
                 let spinner = SPINNER[(self.tick as usize / 2) % SPINNER.len()];
@@ -1330,8 +1322,10 @@ impl App {
                     Span::styled(format!("{spinner} "), pal.fg(ui().accent)),
                     Span::styled(
                         match done {
-                            Some(done) => format!("checking duplicates… {done}"),
-                            None => "checking duplicates…".to_string(),
+                            Some(done) if width >= format::width(&done) + 36 => {
+                                format!("checking duplicates… {done}")
+                            }
+                            _ => "checking duplicates…".to_string(),
                         },
                         pal.dim(),
                     ),
@@ -1353,6 +1347,25 @@ impl App {
                 }
             }
         };
+        // Reserve the live status first. Keep the useful end of a long path.
+        let mut right = right;
+        if right.len() == 3 && right.iter().map(Span::width).sum::<usize>() + 15 > width {
+            right.pop(); // Optional permission hint.
+        }
+        let room = width.saturating_sub(right.iter().map(Span::width).sum::<usize>() + 11);
+        let mut scope = self.scope();
+        if let Some(volume) = &self.volume {
+            if !volume.label.is_empty()
+                && format::width(&scope) + format::width(&volume.label) + 5 <= room
+            {
+                scope.push_str("  ·  ");
+                scope.push_str(&volume.label);
+            }
+        }
+        let left = vec![
+            Span::styled("lla scan", bold),
+            Span::styled(format!("  {}", format::fit_start(&scope, room)), pal.dim()),
+        ];
         let line1 = self.spread(left, right, area.width);
 
         let mut stats = Vec::new();
@@ -1383,6 +1396,13 @@ impl App {
                     ),
                     Span::styled(" safe to clean", pal.dim()),
                 ]);
+            }
+        }
+        let room = width.saturating_sub(right.iter().map(Span::width).sum::<usize>() + 1);
+        if stats.iter().map(Span::width).sum::<usize>() > room {
+            stats.truncate(5); // Keep used and free space, drop the percentage.
+            if stats.iter().map(Span::width).sum::<usize>() > room {
+                stats.drain(..3); // Just free space.
             }
         }
         let line2 = self.spread(stats, right, area.width);
@@ -1510,16 +1530,21 @@ impl App {
                 RootPhase::Scanning => (spinner, pal.fg(ui().accent), String::new()),
                 RootPhase::Done(size) => ("✓", pal.fg(ui().success), format::size(*size)),
             };
+            let path = format::tilde(path, home);
+            let room = (area.width as usize).saturating_sub(5 + detail.len());
+            let label = format::fit_start(&path, room);
+            let padding = 28.min(room).saturating_sub(format::width(&label)).max(1);
             lines.push(Line::from(vec![
                 Span::styled(format!("  {mark} "), style),
-                Span::raw(format!(
-                    "{:<28}",
-                    format::fit(&format::tilde(path, home), 28)
-                )),
+                Span::raw(label),
+                Span::raw(" ".repeat(padding)),
                 Span::styled(detail, pal.dim()),
             ]));
         }
-        lines.push(Line::from(""));
+        if lines.len() + 1 < area.height as usize {
+            lines.push(Line::from(""));
+        }
+        lines.truncate(area.height.saturating_sub(1) as usize);
         let current = job.progress.current.lock().clone();
         let current = format::tilde(&current, home);
         lines.push(Line::from(Span::styled(
@@ -1567,12 +1592,15 @@ impl App {
             .max(1);
         let bar_width = (area.width as usize)
             .saturating_sub(2 + 2 + 16 + 9 + 2)
-            .clamp(4, 12);
+            .min(12);
         let mut lines = vec![
             Line::from(Span::styled("categories", pal.dim())),
             Line::from(""),
         ];
-        for (index, category) in self.order.iter().enumerate() {
+        // Keep the selected row visible in short windows. Duplicates has a spacer.
+        let selected_line = 2 + self.cat + usize::from(self.in_dupes());
+        let skip = (selected_line + 1).saturating_sub(area.height as usize);
+        for (index, category) in self.order.iter().enumerate().skip(skip) {
             let group = report.group(*category);
             let selected = index == self.cat;
             let cursor = if selected { "› " } else { "  " };
@@ -1725,7 +1753,12 @@ impl App {
                     .scan
                     .as_ref()
                     .map_or(category.about(), |scan| scan.about(category));
-                lines.push(Line::from(Span::styled(about, pal.dim())));
+                let description = if category == Category::System {
+                    about.to_owned()
+                } else {
+                    format::fit(about, width as usize)
+                };
+                lines.push(Line::styled(description, pal.dim()));
                 if category == Category::System && !self.custom {
                     lines.push(Line::from(""));
                     lines.push(Line::from(Span::styled(
@@ -1789,7 +1822,17 @@ impl App {
                         Span::styled("only cleanable & unused", pal.dim()),
                     ]
                 };
-                lines.push(self.spread(summary, filter_hint, width));
+                if summary
+                    .iter()
+                    .chain(&filter_hint)
+                    .map(Span::width)
+                    .sum::<usize>()
+                    >= width as usize
+                {
+                    lines.push(Line::from(if self.filter { filter_hint } else { summary }));
+                } else {
+                    lines.push(self.spread(summary, filter_hint, width));
+                }
             }
             Some(browse) => {
                 let node_size = self
@@ -1856,11 +1899,7 @@ impl App {
                 pal.dim(),
             )],
             vec![Span::styled(
-                format!(
-                    "{:>width$}",
-                    "size        last change",
-                    width = tail.min(width as usize)
-                ),
+                format!("{:>9}{:>gap$}", "size", "last change", gap = tail - 9),
                 pal.dim(),
             )],
             width,
@@ -2028,10 +2067,15 @@ impl App {
             right,
             width,
         ));
-        lines.push(Line::from(Span::styled(
-            "Large files stored more than once. One copy always stays.",
+        let about = "Large files stored more than once. One copy always stays.";
+        lines.push(Line::styled(
+            if about.len() <= width as usize {
+                about
+            } else {
+                "One copy always stays."
+            },
             pal.dim(),
-        )));
+        ));
         let Some(dupes) = &self.dupes else {
             let text = match &self.dupe_job {
                 Some(job) => match dupe_progress(&job.progress) {
@@ -2056,14 +2100,13 @@ impl App {
         }
         lines.push(Line::from(""));
         let tail = 9 + 2 + 6;
+        let mut heading = format!("  {}", plural(dupes.groups.len(), "file"));
+        let sort = " · by space you would get back";
+        if heading.len() + format::width(sort) + tail < width as usize {
+            heading.push_str(sort);
+        }
         lines.push(self.spread(
-            vec![Span::styled(
-                format!(
-                    "  {} · by space you would get back",
-                    plural(dupes.groups.len(), "file")
-                ),
-                pal.dim(),
-            )],
+            vec![Span::styled(heading, pal.dim())],
             vec![Span::styled(
                 format!(
                     "{:>width$}",
@@ -2402,7 +2445,9 @@ impl App {
         let permanent = method == Method::Delete || targets.iter().all(|target| target.permanent);
         let some_permanent = targets.iter().any(|target| target.permanent);
         let total: u64 = targets.iter().map(|target| target.size).sum();
-        let shown = targets.len().min(8);
+        // Reserve the warning, total, overflow count and actions before listing paths.
+        let max_height = area.height.saturating_sub(2) as usize;
+        let shown = targets.len().min(8).min(max_height.saturating_sub(9));
         let width = area.width.saturating_sub(4).min(76);
         let height = (shown as u16 + 9).min(area.height.saturating_sub(2));
         let rect = Rect {
@@ -2454,12 +2499,20 @@ impl App {
             Span::styled(" This cannot be undone.", pal.fg(ui().danger))
         } else if some_permanent {
             Span::styled(
-                " Items already in the trash are deleted for good; the rest can be restored.",
+                if inner_width < 73 {
+                    " Trashed items are deleted for good."
+                } else {
+                    " Items already in the trash are deleted for good; the rest can be restored."
+                },
                 pal.fg(ui().warning),
             )
         } else {
             Span::styled(
-                " You can put them back from the trash until you empty it.",
+                if inner_width < 56 {
+                    " Restorable until trash is emptied."
+                } else {
+                    " You can put them back from the trash until you empty it."
+                },
                 pal.dim(),
             )
         };
@@ -2611,6 +2664,39 @@ mod tests {
         );
         app.finish(scan);
         (root, app)
+    }
+
+    #[test]
+    fn compact_scan_keeps_paths_and_confirmation_actions_visible() {
+        let (_root, mut app) = fixture_app();
+        app.targets[0] = PathBuf::from("projects/".repeat(12)).join("latest");
+        let text = screen(&mut app, 44, 13);
+        assert!(text.lines().nth(1).unwrap().contains("latest"), "{text}");
+        assert!(
+            text.lines().nth(2).unwrap().contains("safe to clean"),
+            "{text}"
+        );
+
+        app.modal = Some(Modal::Confirm {
+            method: Method::Delete,
+            targets: (0..8)
+                .map(|n| Target {
+                    path: PathBuf::from(format!("file-{n}")),
+                    size: 100,
+                    permanent: false,
+                })
+                .collect(),
+        });
+        let text = screen(&mut app, 44, 13);
+        for label in [
+            "and 6 more",
+            "800 B",
+            "This cannot be undone.",
+            "y delete",
+            "n cancel",
+        ] {
+            assert!(text.contains(label), "missing {label} in {text}");
+        }
     }
 
     #[test]
@@ -2779,6 +2865,9 @@ mod tests {
         assert!(text.contains("Duplicates"), "{text}");
         assert!(text.contains("movie.mp4"), "{text}");
         assert!(text.contains("3 copies"), "{text}");
+        let compact = screen(&mut app, 94, 14);
+        assert!(compact.contains("One copy always stays."), "{compact}");
+        assert!(compact.contains("wasted  copies"), "{compact}");
 
         // Into the list, open the set and mark every copy one by one.
         press(&mut app, KeyCode::Enter);
