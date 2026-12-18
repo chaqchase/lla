@@ -74,7 +74,8 @@ See [Filtering and search](filtering-and-search.md) for pattern and range syntax
 | --- | --- | --- |
 | `--icons`, `--no-icons` | | Override icon display. |
 | `--hyperlink [always\|auto\|never]` | | Control OSC 8 links. |
-| `--no-color` | | Disable colors. |
+| `--color auto\|always\|never` | | Use automatic color detection (default), force ANSI colors even in pipes, or disable colors. |
+| `--no-color` | | Same as `--color never`. |
 | `--include-dirs` | | Calculate recursive directory sizes. |
 | `--permission-format <format>` | | Choose symbolic, octal, binary, verbose, or compact. |
 | `--hide-group` | | Hide the long-view group column. |

@@ -27,7 +27,8 @@ pub struct Args {
     pub recursive_format: bool,
     pub show_icons: bool,
     pub hyperlinks: bool,
-    pub no_color: bool,
+    /// None leaves terminal and environment detection to the colored crate.
+    pub color_override: Option<bool>,
     pub sort_by: String,
     pub sort_reverse: bool,
     pub sort_dirs_first: bool,
@@ -452,9 +453,20 @@ impl Args {
                     .help("Emit OSC 8 file hyperlinks (always, auto, never)"),
             )
             .arg(
+                Arg::with_name("color")
+                    .long("color")
+                    .takes_value(true)
+                    .value_name("WHEN")
+                    .possible_values(["auto", "always", "never"])
+                    .default_value("auto")
+                    .overrides_with("color")
+                    .help("Control ANSI colors. Use always for pipes and previews"),
+            )
+            .arg(
                 Arg::with_name("no-color")
                     .long("no-color")
-                    .help("Disable all colors in the output"),
+                    .overrides_with("color")
+                    .help("Disable colors (same as --color never)"),
             )
             .arg(
                 Arg::with_name("sort")
@@ -1074,7 +1086,7 @@ impl Args {
                     recursive_format: false,
                     show_icons: config.show_icons,
                     hyperlinks: false,
-                    no_color: false,
+                    color_override: None,
                     sort_by: config.default_sort.clone(),
                     sort_reverse: false,
                     sort_dirs_first: config.sort.dirs_first,
@@ -1560,7 +1572,12 @@ impl Args {
                 }
                 _ => false,
             },
-            no_color: matches.is_present("no-color"),
+            color_override: match matches.value_of("color") {
+                Some("always") => Some(true),
+                Some("never") => Some(false),
+                _ if matches.is_present("no-color") => Some(false),
+                _ => None,
+            },
             sort_by: matches
                 .value_of("sort")
                 .unwrap_or(&config.default_sort)

@@ -20,6 +20,7 @@ _lla() {
 '-d+[Set the depth for tree listing (default from config)]: : ' \
 '--depth=[Set the depth for tree listing (default from config)]: : ' \
 '--hyperlink=[Emit OSC 8 file hyperlinks (always, auto, never)]:WHEN:(always auto automatic never)' \
+'--color=[Control ANSI colors. Use always for pipes and previews]:WHEN:(auto always never)' \
 '-s+[Sort files by name, size, or date]: :(name size date)' \
 '--sort=[Sort files by name, size, or date]: :(name size date)' \
 '-f+[Filter files by name or extension]: : ' \
@@ -64,7 +65,7 @@ _lla() {
 '(--dirs)--contents[Open the fuzzy finder searching inside files (implies -F)]' \
 '--icons[Show icons for files and directories (overrides config setting)]' \
 '--no-icons[Hide icons for files and directories (overrides config setting)]' \
-'--no-color[Disable all colors in the output]' \
+'--no-color[Disable colors (same as --color never)]' \
 '-r[Reverse the sort order]' \
 '--sort-reverse[Reverse the sort order]' \
 '--sort-dirs-first[List directories before files (overrides config setting)]' \
@@ -442,6 +443,7 @@ _arguments "${_arguments_options[@]}" \
 '-d+[Set the depth for tree listing (default from config)]: : ' \
 '--depth=[Set the depth for tree listing (default from config)]: : ' \
 '--hyperlink=[Emit OSC 8 file hyperlinks (always, auto, never)]:WHEN:(always auto automatic never)' \
+'--color=[Control ANSI colors. Use always for pipes and previews]:WHEN:(auto always never)' \
 '-s+[Sort files by name, size, or date]: :(name size date)' \
 '--sort=[Sort files by name, size, or date]: :(name size date)' \
 '-f+[Filter files by name or extension]: : ' \
@@ -486,7 +488,7 @@ _arguments "${_arguments_options[@]}" \
 '(--dirs)--contents[Open the fuzzy finder searching inside files (implies -F)]' \
 '--icons[Show icons for files and directories (overrides config setting)]' \
 '--no-icons[Hide icons for files and directories (overrides config setting)]' \
-'--no-color[Disable all colors in the output]' \
+'--no-color[Disable colors (same as --color never)]' \
 '-r[Reverse the sort order]' \
 '--sort-reverse[Reverse the sort order]' \
 '--sort-dirs-first[List directories before files (overrides config setting)]' \

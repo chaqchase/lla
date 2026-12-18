@@ -186,6 +186,58 @@ fn invalid_depth_is_rejected() {
 }
 
 #[test]
+fn color_controls_piped_tree_previews() {
+    let home = TempDir::new().unwrap();
+    let root = tree_fixture();
+    let preview = |flags: &[&str]| {
+        let output = command(
+            &home,
+            root.path(),
+            &["--tree", "--depth=2", "--icons", "--sort-dirs-first"],
+        )
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .args(flags)
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{flags:?}: {}", stderr(&output));
+        stdout(&output)
+    };
+
+    let plain = preview(&[]);
+    assert!(plain.contains("README.md"));
+    assert!(!plain.contains('\x1b'));
+    assert_eq!(preview(&["--color=auto"]), plain);
+    let colored = preview(&["--color", "always"]);
+    assert!(colored.contains("\x1b["), "{colored:?}");
+    assert_eq!(
+        strip_ansi_escapes::strip(colored).unwrap(),
+        plain.as_bytes()
+    );
+}
+
+#[test]
+fn explicit_color_flags_override_environment_and_last_flag_wins() {
+    let home = TempDir::new().unwrap();
+    let root = tree_fixture();
+    for (flags, expected) in [
+        (&["--color=always"][..], true),
+        (&["--color=never"], false),
+        (&["--no-color"], false),
+        (&["--no-color", "--color=always"], true),
+        (&["--color=always", "--no-color"], false),
+    ] {
+        let output = command(&home, root.path(), &["-t", "-d", "1"])
+            .env("CLICOLOR_FORCE", if expected { "0" } else { "1" })
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flags:?}: {}", stderr(&output));
+        assert_eq!(stdout(&output).contains("\x1b["), expected, "{flags:?}");
+    }
+}
+
+#[test]
 fn piped_output_has_no_icons_from_config() {
     let home = TempDir::new().unwrap();
     let root = tree_fixture();
