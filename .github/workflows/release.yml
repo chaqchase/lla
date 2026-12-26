@@ -173,10 +173,10 @@ jobs:
             target: i686-unknown-linux-musl
             artifact_name: lla-linux-i686-musl
             libc: musl
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact_name: lla-macos-amd64
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact_name: lla-macos-arm64
           - os: windows-latest
