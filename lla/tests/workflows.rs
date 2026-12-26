@@ -315,7 +315,14 @@ fn git_review_tree_deletions_renames_and_same_size_edits() {
     assert!(!f.out(&["--changed"]).status.success());
     assert!(!f.run(&["repo", "--changed", "--print0"]).contains("lost"));
     assert!(f.run(&["repo", "--changed", "-t"]).contains("file name.rs"));
-    assert!(f.run(&["diff", "repo", "--git"]).contains("file name.rs"));
+    for dir in ["repo", "repo/src"] {
+        assert!(f.run(&["diff", dir, "--git"]).contains("file name.rs"));
+    }
+    let diff = f.run(&["diff", "repo/src/file name.rs", "--git"]);
+    assert!(
+        diff.contains("port=3000") && diff.contains("port=5000"),
+        "{diff}"
+    );
     let git = f.json(&["repo", "-G", "--json"]);
     let folder = git
         .as_array()
@@ -336,6 +343,11 @@ fn git_review_tree_deletions_renames_and_same_size_edits() {
         "repo",
         &["worktree", "add", "--detach", "../linked", "HEAD"],
     );
+    f.write("linked/src/file name.rs", "port=6000");
+    assert!(f
+        .run(&["diff", "linked/src", "--git"])
+        .contains("file name.rs"));
+    f.git("linked", &["restore", "src/file name.rs"]);
     f.write("linked/added", "new");
     f.write("fresh/other", "new");
     f.git("fresh", &["init", "-q"]);

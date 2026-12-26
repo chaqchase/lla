@@ -519,19 +519,13 @@ fn git_repo_root(path: &Path) -> Result<PathBuf> {
         path.parent().unwrap_or_else(|| Path::new("/"))
     };
 
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .current_dir(cd_target)
-        .output()?;
-    if !output.status.success() {
-        return Err(LlaError::Other(format!(
+    // Match resolve_path's canonical form, including verbatim Windows paths.
+    crate::formatter::git::GitFormatter::repo_root(cd_target).ok_or_else(|| {
+        LlaError::Other(format!(
             "'{}' is not inside a git repository",
             path.display()
-        )));
-    }
-    let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(PathBuf::from(root))
+        ))
+    })
 }
 
 fn to_git_path(path: &Path) -> String {
