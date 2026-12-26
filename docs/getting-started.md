@@ -157,9 +157,11 @@ lla upgrade --version v0.9.4-preview.1 --path .\lla-preview.exe
 ```
 
 A second executable still shares your usual settings and plugins. For a first
-test, try read-only commands such as `./lla-preview --json` and
-`./lla-preview project` in a sample directory. Run `lla --version` to check
-your original copy. Remove the separate file when you finish testing.
+test, run `./lla-preview -F` in a large folder. Start typing as soon as the
+prompt appears. Move to a match as more files arrive and press `Esc` to
+cancel. See [finder controls](navigation.md#fuzzy-view) for more.
+Run `lla --version` to check your original copy. Remove the separate file
+when you finish testing.
 
 ### Follow a channel
 

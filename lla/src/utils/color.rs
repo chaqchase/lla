@@ -89,10 +89,6 @@ fn style_as(text: String, path: &Path, kind: FileKind) -> ColoredString {
     }
 }
 
-pub fn colorize_file_name(path: &Path) -> ColoredString {
-    colorize_file_name_as(path, FileKind::of_path(path))
-}
-
 pub fn colorize_file_name_as(path: &Path, kind: FileKind) -> ColoredString {
     let name = display_name(path);
     // "." and "/" have no file name; don't decorate them as "./" or "//".

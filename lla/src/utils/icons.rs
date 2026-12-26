@@ -459,13 +459,6 @@ fn get_special_file_icon(filename: &str) -> Option<&'static str> {
     }
 }
 
-pub fn format_with_icon(path: &Path, name: String, show_icons: bool) -> String {
-    if !show_icons {
-        return name;
-    }
-    format_with_icon_as(path, FileKind::of_path(path), name, true)
-}
-
 /// Prefixes an already-colored name with an icon styled for `kind`.
 pub fn format_with_icon_as(path: &Path, kind: FileKind, name: String, show_icons: bool) -> String {
     if !show_icons {

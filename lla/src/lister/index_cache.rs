@@ -18,7 +18,7 @@ const MAGIC: &[u8] = b"LLA-FINDER-INDEX-1\n";
 pub const MIN_WALK: Duration = Duration::from_millis(300);
 /// Cache files kept; the least recently written go first.
 const KEEP: usize = 16;
-const BATCH: usize = 4096;
+const BATCH: usize = 1024;
 
 /// The cache file for a folder searched with these settings.
 pub fn location(
@@ -135,7 +135,8 @@ pub fn load(path: &Path, mut send: impl FnMut(Vec<(String, bool)>) -> bool) -> i
     let mut chunk = vec![0u8; 256 * 1024];
     let mut at = 0;
     let mut previous: Vec<u8> = Vec::new();
-    let mut batch = Vec::with_capacity(BATCH);
+    let mut batch_size = 32;
+    let mut batch = Vec::with_capacity(batch_size);
     let mut ended = false;
     loop {
         // Parse every whole record in the buffer.
@@ -150,10 +151,11 @@ pub fn load(path: &Path, mut send: impl FnMut(Vec<(String, bool)>) -> bool) -> i
             let rel =
                 String::from_utf8(previous.clone()).map_err(|_| io::ErrorKind::InvalidData)?;
             batch.push((rel, folder));
-            if batch.len() == BATCH
-                && !send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))
-            {
-                return Ok(());
+            if batch.len() == batch_size {
+                batch_size = BATCH;
+                if !send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH))) {
+                    return Ok(());
+                }
             }
         }
         if ended {
@@ -252,7 +254,8 @@ mod tests {
         let entries = (0..20_000).map(|n| (format!("f{n}"), false)).collect();
         save(&path, entries).unwrap();
         let mut batches = 0;
-        load(&path, |_| {
+        load(&path, |batch| {
+            assert_eq!(batch.len(), 32);
             batches += 1;
             false
         })

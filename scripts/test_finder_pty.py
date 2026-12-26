@@ -118,6 +118,22 @@ def check(binary, temp):
         app.wait_for(b"note.txt")
         app.finish(b"\x03", b"")
     print("PASS narrow resize, help, Ctrl-C and terminal restoration")
+    burst = temp / "burst"
+    burst.mkdir()
+    (burst / "alpha.txt").write_text("initial selection\n")
+    (burst / "zulu.txt").write_text("target preview\n")
+    with Picker(binary, env, burst, "-F") as app:
+        # The preview confirms alpha is selected. Send the entire query and
+        # Enter in one write, without waiting for an intermediate redraw.
+        app.wait_for(b"initial selection")
+        app.finish(b"zulu.txt\r", b"./zulu.txt\n")
+    print("PASS query and Enter in one write pick the new match")
+    with Picker(binary, env, burst, "-F") as app:
+        app.wait_for(b"Type to search")
+        app.press(b"zulu")
+        app.wait_for(b"target preview")
+        app.finish(b"\x17alpha.txt\x03", b"")
+    print("PASS typing from the first prompt and canceling during a query change")
     native = temp / "native"
     native.mkdir()
     name = b"with space\nline.bin"

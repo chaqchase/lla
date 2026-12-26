@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The fuzzy finder shows paths during the scan, keeps your selection as results arrive and stops outdated searches and previews.
 - Upgrade the WASM runtime, HTTP clients, archive reader and date handling. Metadata-only WASM plugins receive entry data without a filesystem mount. The host rejects write-only or delete-only mounts that would need additional access.
 - Listings across roots share a single JSON array or CSV header. `--print0` emits paths for scripts and `--strict` reports incomplete walks through the exit status.
 - Plugin overrides last for one invocation. Unattended installs require explicit package selection. Reading settings leaves missing configuration files untouched.

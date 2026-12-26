@@ -94,8 +94,11 @@ lla --fuzzy
 
 Fuzzy view supports interactive search, multi-selection, and file actions.
 Matched characters are highlighted, and matches in the file name rank above
-matches in its directory. Searching runs in the background, so typing stays
-responsive even in folders with millions of files.
+matches in its directory.
+
+Start typing as soon as the prompt appears. Files and folders show up as the finder scans. The best match stays at the top. Once you move with the arrow keys, the highlight follows your choice while it stays in the list.
+
+Press `Enter` to pick the highlighted path during the scan. If you type a query and press `Enter` before any result appears, the finder waits for the final ranking. Press `Esc` to cancel.
 
 `Ctrl+F` switches between three modes, shown before the prompt:
 
@@ -130,9 +133,8 @@ everywhere else, including Windows Terminal and inside tmux. Set
 
 The finder and its previews use the colors of your current theme.
 
-Large folders are remembered between runs: when reading a folder takes a
-while, its file list is saved in the cache directory, and the next time results
-appear right away while the folder is read again in the background. Set
+For large folders, the finder can show cached paths while it checks the folder
+again. The fresh list replaces the cached one when the scan finishes. Set
 `listers.fuzzy.remember_index = false` to turn this off.
 
 Press `F1` for keyboard help. Text mode starts with up to 20 lines per file and 2,000 overall. Press `F3` to double the limits, up to 320 per file and 32,000 overall. The status line reports skipped binary, unreadable and oversized files.
