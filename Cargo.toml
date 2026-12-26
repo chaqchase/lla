@@ -10,13 +10,10 @@ members = [
 ]
 
 [workspace.package]
-description = "Blazing Fast and highly customizable ls Replacement with Superpowers"
 authors = ["Achaq <hi@achaq.dev>"]
 version = "0.9.3"
-categories = ["utilities", "file-system", "cli", "file-management"]
 edition = "2021"
 license = "MIT"
-keywords = ["ls", "file-system", "cli", "file-management"]
 repository = "https://github.com/chaqchase/lla"
 
 [workspace.dependencies]
@@ -27,8 +24,8 @@ toml = "0.8.19"
 dirs = "5.0.1"
 colored = "2.0"
 rayon = "1.5"
-chrono = "0.4"
-chrono-humanize = "0.2"
+jiff = "1.1.1"
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
 libloading = "0.8.5"
 serde_json = "1.0"
 walkdir = "2.5"

@@ -1,7 +1,7 @@
 use crate::commands::args::ConfigAction;
 use crate::error::{ConfigErrorKind, LlaError, Result};
 use crate::theme::{load_theme, Theme};
-use chrono::format::{Item, StrftimeItems};
+use crate::utils::dates::date_pattern;
 use colored::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -135,10 +135,10 @@ pub fn validate_long_date_format(key: &str, value: &str) -> Result<()> {
         )));
     }
 
-    if StrftimeItems::new(value).any(|item| matches!(item, Item::Error)) {
+    if value != DEFAULT_LONG_DATE_FORMAT && date_pattern(value).is_none() {
         return Err(LlaError::Config(ConfigErrorKind::InvalidValue(
             key.to_string(),
-            "must be a valid chrono strftime format".to_string(),
+            "must be a valid strftime format".to_string(),
         )));
     }
 
@@ -284,10 +284,10 @@ where
     D: serde::Deserializer<'de>,
 {
     let path_str = String::deserialize(deserializer)?;
-    if path_str.starts_with('~') {
+    if path_str == "~" || path_str.starts_with("~/") {
         let home = dirs::home_dir()
             .ok_or_else(|| serde::de::Error::custom("Could not determine home directory"))?;
-        Ok(home.join(&path_str[2..]))
+        Ok(home.join(path_str.strip_prefix("~/").unwrap_or("")))
     } else {
         Ok(PathBuf::from(path_str))
     }
@@ -302,10 +302,10 @@ where
     let list = Vec::<String>::deserialize(deserializer)?;
     let mut result = Vec::with_capacity(list.len());
     for s in list {
-        if s.starts_with('~') {
+        if s == "~" || s.starts_with("~/") {
             let home = dirs::home_dir()
                 .ok_or_else(|| serde::de::Error::custom("Could not determine home directory"))?;
-            result.push(home.join(&s[2..]));
+            result.push(home.join(s.strip_prefix("~/").unwrap_or("")));
         } else {
             result.push(PathBuf::from(s));
         }
@@ -408,21 +408,13 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         if path.exists() {
             let contents = fs::read_to_string(path)?;
             let config: Config = toml::from_str(&contents)?;
-            config.ensure_plugins_dir()?;
             config.validate_settings()?;
             Ok(config)
         } else {
-            let config = Config::default();
-            config.ensure_plugins_dir()?;
-            config.save(path)?;
-            Ok(config)
+            Ok(Config::default())
         }
     }
 
@@ -603,7 +595,7 @@ hide_group = {}
 relative_dates = {}
 
 # Date/time format for absolute dates in long format
-# Uses chrono strftime syntax (e.g., "%Y-%m-%d %H:%M" to show the year)
+# Uses strftime syntax (e.g., "%Y-%m-%d %H:%M" to show the year)
 # Default: "%b %d %H:%M"
 date_format = "{}"
 
@@ -735,19 +727,20 @@ remember_index = {}"#,
             }
         }
 
-        if !self.shortcuts.is_empty() {
-            content.push_str("\n\n# Command shortcuts\n");
-            content.push_str("# Define custom shortcuts for frequently used plugin commands\n");
-            content.push_str("[shortcuts]\n");
-            for (name, cmd) in &self.shortcuts {
-                content.push_str(&format!(
-                    r#"{}={{ plugin_name = "{}", action = "{}""#,
-                    name, cmd.plugin_name, cmd.action
-                ));
-                if let Some(desc) = &cmd.description {
-                    content.push_str(&format!(r#", description = "{}""#, desc));
+        if !self.shortcuts.is_empty() || !self.plugin_aliases.is_empty() {
+            content.push_str("\n\n# Command shortcuts and plugin aliases\n");
+            for (key, table) in [
+                ("shortcuts", TomlValue::try_from(&self.shortcuts)),
+                ("plugin_aliases", TomlValue::try_from(&self.plugin_aliases)),
+            ] {
+                if let Ok(TomlValue::Table(values)) = table {
+                    if !values.is_empty() {
+                        content.push_str(&format!("[{key}]\n"));
+                        for (name, value) in values {
+                            content.push_str(&format!("{} = {value}\n", format_string(&name)));
+                        }
+                    }
                 }
-                content.push_str("}\n");
             }
         }
 
@@ -762,7 +755,39 @@ remember_index = {}"#,
         }
 
         self.ensure_plugins_dir()?;
-        fs::write(path, self.generate_config_content())?;
+        let contents = if path.is_file() {
+            // Edit only changed settings. Preserve unknown keys, comments and path spelling.
+            let source = fs::read_to_string(path)?;
+            let previous: Self = toml::from_str(&source)?;
+            let parse = |s: &str| {
+                s.parse::<toml_edit::DocumentMut>()
+                    .map_err(|e| LlaError::Config(ConfigErrorKind::InvalidFormat(e.to_string())))
+            };
+            let mut doc = parse(&source)?;
+            let typed = |cfg: &Self| {
+                toml::to_string(cfg)
+                    .map_err(|e| LlaError::Config(ConfigErrorKind::InvalidFormat(e.to_string())))
+            };
+            let before = parse(&typed(&previous)?)?;
+            let after = parse(&typed(self)?)?;
+            edit_settings(doc.as_table_mut(), before.as_table(), after.as_table());
+            doc.to_string()
+        } else {
+            self.generate_config_content()
+        };
+        let _: Self = toml::from_str(&contents)?;
+        let target = if path.is_symlink() {
+            path.canonicalize()?
+        } else {
+            path.to_owned()
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+        std::io::Write::write_all(&mut temp, contents.as_bytes())?;
+        if let Ok(meta) = target.metadata() {
+            temp.as_file().set_permissions(meta.permissions())?
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(&target).map_err(|err| err.error)?;
         Ok(())
     }
 
@@ -789,7 +814,6 @@ remember_index = {}"#,
         })?;
 
         *self = merged;
-        self.ensure_plugins_dir()?;
         self.validate_settings()?;
         Ok(())
     }
@@ -961,9 +985,9 @@ remember_index = {}"#,
             )));
         }
 
-        if !self.plugins_dir.exists() {
+        if self.plugins_dir.exists() && !self.plugins_dir.is_dir() {
             return Err(LlaError::Config(ConfigErrorKind::InvalidPath(format!(
-                "Plugins directory does not exist: {}",
+                "Plugin path is not a directory: {}",
                 self.plugins_dir.display()
             ))));
         }
@@ -1084,13 +1108,13 @@ remember_index = {}"#,
 
                 let mut resolved = Vec::with_capacity(paths.len());
                 for s in paths {
-                    if s.starts_with('~') {
+                    if s == "~" || s.starts_with("~/") {
                         let home = dirs::home_dir().ok_or_else(|| {
                             LlaError::Config(ConfigErrorKind::InvalidPath(
                                 "Could not determine home directory".to_string(),
                             ))
                         })?;
-                        resolved.push(home.join(&s[2..]));
+                        resolved.push(home.join(s.strip_prefix("~/").unwrap_or("")));
                     } else {
                         resolved.push(PathBuf::from(s));
                     }
@@ -1330,6 +1354,31 @@ impl Default for Config {
             plugin_aliases: HashMap::new(),
             theme: default_theme_name(),
             permission_format: default_permission_format(),
+        }
+    }
+}
+
+fn edit_settings(doc: &mut toml_edit::Table, before: &toml_edit::Table, after: &toml_edit::Table) {
+    for (k, _) in before.iter() {
+        if !after.contains_key(k) {
+            doc.remove(k);
+        }
+    }
+    for (k, v) in after.iter() {
+        if before
+            .get(k)
+            .is_some_and(|old| old.to_string() == v.to_string())
+        {
+            continue;
+        }
+        if let (Some(dst), Some(prev), Some(next)) = (
+            doc.get_mut(k).and_then(toml_edit::Item::as_table_mut),
+            before.get(k).and_then(toml_edit::Item::as_table),
+            v.as_table(),
+        ) {
+            edit_settings(dst, prev, next);
+        } else {
+            doc.insert(k, v.clone());
         }
     }
 }
@@ -1858,7 +1907,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_existing_config_creates_missing_plugins_dir() {
+    fn loading_config_is_read_only_and_explicit_save_preserves_custom_settings() {
         let config_dir = tempfile::tempdir().unwrap();
         let plugins_dir = config_dir.path().join("missing-plugins");
         let config_path = config_dir.path().join("config.toml");
@@ -1871,7 +1920,24 @@ mod tests {
         let loaded = Config::load(&config_path).unwrap();
 
         assert_eq!(loaded.plugins_dir, plugins_dir);
-        assert!(loaded.plugins_dir.is_dir());
+        assert!(!loaded.plugins_dir.exists());
+        fs::write(
+            &config_path,
+            format!(
+                "{}\n# Keep me\n[plugin_aliases]\nabc = 'abc_plugin'\n[custom]\nanswer = 42\n",
+                config.generate_config_content()
+            ),
+        )
+        .unwrap();
+        let mut config = Config::load(&config_path).unwrap();
+        config.show_icons = !config.show_icons;
+        config.save(&config_path).unwrap();
+        let text = fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains("# Keep me") && text.contains("answer = 42"));
+        assert_eq!(
+            Config::load(&config_path).unwrap().plugin_aliases["abc"],
+            "abc_plugin"
+        );
     }
 
     #[test]

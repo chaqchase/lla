@@ -3,6 +3,7 @@ use colored::Colorize;
 use dialoguer::Select;
 use indicatif::{ProgressBar, ProgressStyle};
 use lla_plugin_sdk::{interface::proto, response, ActionArguments, Plugin};
+use lla_plugin_utils::http::LazyClient;
 use lla_plugin_utils::{
     config::PluginConfig,
     typed_action_arguments_as_strings,
@@ -208,20 +209,22 @@ impl PluginConfig for HackerNewsConfig {}
 
 pub struct HackerNewsPlugin {
     base: BasePlugin<HackerNewsConfig>,
-    http: Client,
+    http: LazyClient<Client>,
 }
 
 impl HackerNewsPlugin {
     pub fn new() -> Self {
         let plugin_name = env!("CARGO_PKG_NAME");
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(format!(
-                "lla-hackernews-plugin/{}",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = LazyClient::new(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(30))
+                .user_agent(format!(
+                    "lla-hackernews-plugin/{}",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .build()
+                .map_err(|error| format!("Cannot initialize HTTP client: {error}"))
+        });
 
         let plugin = Self {
             base: BasePlugin::with_name(plugin_name),
@@ -303,6 +306,7 @@ impl HackerNewsPlugin {
         let url = topic.api_endpoint();
         let response = self
             .http
+            .get()?
             .get(&url)
             .send()
             .map_err(|e| format!("Failed to fetch story IDs: {}", e))?;
@@ -318,6 +322,7 @@ impl HackerNewsPlugin {
         let url = format!("{}/item/{}.json", HN_API_BASE, id);
         let response = self
             .http
+            .get()?
             .get(&url)
             .send()
             .map_err(|e| format!("Failed to fetch item {}: {}", id, e))?;

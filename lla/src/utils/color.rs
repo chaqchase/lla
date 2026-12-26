@@ -488,9 +488,10 @@ pub fn colorize_date(date: &std::time::SystemTime) -> ColoredString {
 }
 
 pub fn colorize_date_with_format(date: &std::time::SystemTime, format: &str) -> ColoredString {
-    let datetime: chrono::DateTime<chrono::Local> = (*date).into();
-    let formatted = datetime.format(format).to_string();
-
+    let formatted = jiff::ZonedDateTime::try_from(*date)
+        .ok()
+        .and_then(|dt| jiff::fmt::strtime::format(format, &dt).ok())
+        .unwrap_or_else(|| "-".to_string());
     colorize_date_text(formatted)
 }
 
@@ -503,18 +504,12 @@ pub fn colorize_date_text(formatted: String) -> ColoredString {
 }
 
 pub fn colorize_date_relative(date: &std::time::SystemTime) -> ColoredString {
-    let dt: chrono::DateTime<chrono::Local> = (*date).into();
-    // Use signed difference "dt - now":
-    //  - Past times => negative duration => "X ago"
-    //  - Future times => positive duration => "in X"
-    let delta = dt.signed_duration_since(chrono::Local::now());
-    let text = chrono_humanize::HumanTime::from(delta).to_string();
-
-    if is_no_color() {
-        text.normal()
-    } else {
-        text.color(get_color(&get_theme().colors.date))
-    }
+    let now = std::time::SystemTime::now();
+    let delta = match date.duration_since(now) {
+        Ok(d) => d.as_secs().min(i64::MAX as u64) as i64,
+        Err(e) => -(e.duration().as_secs().min(i64::MAX as u64) as i64),
+    };
+    colorize_date_text(super::dates::relative_time(delta))
 }
 
 #[cfg(unix)]

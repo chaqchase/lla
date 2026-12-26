@@ -2,6 +2,7 @@
 //! tables for CSV, listings for archives, image sizes and hex dumps, all in
 //! the colors of the current theme.
 
+use super::fuzzy::{Patch, Selection};
 use super::graphics::{self, Graphic, Protocol};
 use crate::theme::palette::{self, Tone};
 use crate::utils::color::{colorize_date_relative, colorize_size};
@@ -50,21 +51,56 @@ pub struct Preview {
 
 /// Builds previews on their own thread so moving through results never waits
 /// for a file to be read or highlighted. Only the newest request is served.
-pub fn spawn_worker(requests: Receiver<Request>, previews: Sender<Preview>) {
+pub fn spawn_worker(
+    requests: Receiver<Request>,
+    previews: Sender<Preview>,
+    patch: Option<Patch>,
+    selection: Option<Selection>,
+    respect_gitignore: bool,
+) {
     std::thread::spawn(move || {
-        let mut cache: VecDeque<Preview> = VecDeque::with_capacity(CACHE_SIZE);
+        let mut cache: VecDeque<(Option<std::time::SystemTime>, Preview)> =
+            VecDeque::with_capacity(CACHE_SIZE);
         while let Ok(mut request) = requests.recv() {
             while let Ok(newer) = requests.try_recv() {
                 request = newer;
             }
-            let preview = match cache.iter().find(|cached| cached.request == request) {
-                Some(cached) => cached.clone(),
+            let mtime = request
+                .path
+                .symlink_metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok());
+            let preview = match cache.iter().find(|(stamp, cached)| {
+                stamp.is_some() && *stamp == mtime && cached.request == request
+            }) {
+                Some((_, cached)) => cached.clone(),
                 None => {
-                    let preview = render(&request);
+                    let mut preview =
+                        if let Some(get) = patch.as_ref().filter(|_| request.line.is_none()) {
+                            Preview {
+                                lines: get(&request.path)
+                                    .0
+                                    .lines()
+                                    .take(request.height)
+                                    .map(sanitize)
+                                    .collect(),
+                                request: request.clone(),
+                                graphic: None,
+                            }
+                        } else {
+                            render_scoped(&request, selection.as_ref(), respect_gitignore)
+                        };
+                    if crate::theme::is_no_color() {
+                        preview.graphic = None;
+                        for line in &mut preview.lines {
+                            *line = console::strip_ansi_codes(line).into_owned();
+                        }
+                    }
                     if cache.len() == CACHE_SIZE {
                         cache.pop_front();
                     }
-                    cache.push_back(preview.clone());
+                    cache.push_back((mtime, preview.clone()));
                     preview
                 }
             };
@@ -99,7 +135,16 @@ pub fn build(path: &Path, height: usize, width: usize) -> Vec<String> {
 }
 
 /// A header, a rule, then the content.
+#[cfg(test)]
 pub fn render(request: &Request) -> Preview {
+    render_scoped(request, None, false)
+}
+
+fn render_scoped(
+    request: &Request,
+    selection: Option<&Selection>,
+    respect_gitignore: bool,
+) -> Preview {
     let Request {
         path,
         height,
@@ -114,9 +159,9 @@ pub fn render(request: &Request) -> Preview {
     };
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| sanitize(&name.to_string_lossy()))
         .unwrap_or_default();
-    let metadata = match path.metadata() {
+    let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
         Err(e) => {
             return done(
@@ -131,7 +176,9 @@ pub fn render(request: &Request) -> Preview {
     let room = height.saturating_sub(3);
 
     let body = if metadata.is_dir() {
-        folder(path, room)
+        folder(path, room, selection, respect_gitignore)
+    } else if !metadata.is_file() {
+        Body::message("symlink or special file · preview disabled")
     } else {
         let limit = if line.is_some() {
             MAX_BYTES_AT_LINE
@@ -170,20 +217,36 @@ pub fn render(request: &Request) -> Preview {
 }
 
 /// The entries of a folder, folders first.
-fn folder(path: &Path, height: usize) -> Body {
+fn folder(path: &Path, height: usize, selection: Option<&Selection>, git: bool) -> Body {
     let ui = palette::current();
-    let Ok(read) = std::fs::read_dir(path) else {
-        return Body::message("cannot read this folder");
-    };
     let mut entries: Vec<(bool, String, u64)> = Vec::new();
     let mut total = 0;
-    for entry in read.flatten() {
+    for entry in ignore::WalkBuilder::new(path)
+        .hidden(false)
+        .follow_links(false)
+        .max_depth(Some(1))
+        .git_ignore(git)
+        .git_exclude(git)
+        .git_global(git)
+        .parents(git)
+        .ignore(git)
+        .require_git(false)
+        .build()
+    {
+        let Ok(entry) = entry else {
+            return Body::message("cannot read this folder");
+        };
+        if entry.depth() == 0 || git && entry.file_name() == ".git" {
+            continue;
+        }
+        let dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        if selection.is_some_and(|accept| !accept(entry.path(), dir)) {
+            continue;
+        }
         total += 1;
         if entries.len() < MAX_FOLDER_ENTRIES {
-            let meta = entry.metadata().ok();
-            let dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
-            let size = meta.map_or(0, |meta| meta.len());
-            entries.push((dir, entry.file_name().to_string_lossy().into_owned(), size));
+            let size = entry.metadata().map_or(0, |m| m.len());
+            entries.push((dir, sanitize(&entry.file_name().to_string_lossy()), size));
         }
     }
     entries.sort_by(|a, b| {
@@ -468,9 +531,13 @@ fn zip_listing(path: &Path, height: usize) -> Option<Body> {
     let mut rows = Vec::new();
     for index in 0..total {
         let entry = archive.by_index_raw(index).ok()?;
-        unpacked += entry.size();
+        unpacked = unpacked.saturating_add(entry.size());
         if rows.len() < height.saturating_sub(1) {
-            rows.push((entry.name().to_string(), entry.size(), entry.is_dir()));
+            rows.push((
+                entry.name().ok()?.into_owned(),
+                entry.size(),
+                entry.is_dir(),
+            ));
         }
     }
     let more = (total > rows.len()).then(|| format!("… {} more", total - rows.len()));
@@ -643,7 +710,7 @@ pub fn warm_up() {
 fn find_syntax(path: &Path, first_line: &str) -> (&'static SyntaxSet, &'static SyntaxReference) {
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| sanitize(&name.to_string_lossy()))
         .unwrap_or_default();
     let ext = extension(path);
     let alias = match ext.as_str() {
@@ -1087,5 +1154,18 @@ mod tests {
     #[test]
     fn file_content_cannot_reach_the_terminal() {
         assert_eq!(sanitize("a\x1b[31mb\tc"), "a[31mb    c");
+    }
+
+    #[test]
+    fn folder_preview_applies_the_same_filter_and_git_policy() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["visible", "hidden", "git-hidden"] {
+            std::fs::write(d.path().join(name), "").unwrap();
+        }
+        std::fs::write(d.path().join(".gitignore"), "git-hidden\n").unwrap();
+        let accept: Selection = std::sync::Arc::new(|p, _| !p.ends_with("hidden"));
+        let rendered = folder(d.path(), 12, Some(&accept), true).lines.join("\n");
+        assert!(rendered.contains("visible"));
+        assert!(!rendered.contains("hidden"));
     }
 }

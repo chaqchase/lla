@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt into preview builds with `lla upgrade --channel preview` or either installer. Return with `lla upgrade --channel stable`. Preview builds use their own prebuilt plugin bundles.
+- Review Git changes in a tree or picker, inspect patches, search edits and compare the working tree with a reference.
+- Browse files with `--explore`, jump to a directory by name and watch listings or stream NDJSON events.
+- Compare disk usage over time, protect worktrees and pinned paths, and inspect or restore managed quarantine items.
+- Save directory snapshots with optional hashes, compare file contents with `diff --exact`, inspect a project and run read-only diagnostics.
+- Search plugin packages, manage individual installations and filter or sort by typed fields.
+
+### Changed
+
+- Upgrade the WASM runtime, HTTP clients, archive reader and date handling. Metadata-only WASM plugins receive entry data without a filesystem mount. The host rejects write-only or delete-only mounts that would need additional access.
+- Listings across roots share a single JSON array or CSV header. `--print0` emits paths for scripts and `--strict` reports incomplete walks through the exit status.
+- Plugin overrides last for one invocation. Unattended installs require explicit package selection. Reading settings leaves missing configuration files untouched.
+
+### Fixed
+
+- Search applies shared selection rules before invoking ripgrep in bounded batches. Relative paths, quoted CSV fields, context lines and color controls work consistently.
+- Preserve parent context in filtered trees, descendant changes in Git status and staged rename origins. Avoid dropping settings when editing plugin preferences.
+- Recheck folder contents, protected paths, duplicate survivors and transfer conflicts immediately before cleanup. Keep recovery details on interruption.
+
 ## [0.9.3] - 2026-12-18
 
 ### Fixed

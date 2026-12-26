@@ -2,7 +2,11 @@ pub mod actions;
 pub mod cache;
 pub mod config;
 pub mod format;
+pub mod git_history;
+pub mod http;
+pub mod project;
 pub mod syntax;
+pub mod transfer;
 pub mod trash;
 pub mod ui;
 

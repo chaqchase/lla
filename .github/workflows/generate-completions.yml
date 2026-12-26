@@ -5,6 +5,10 @@ on:
   push:
     paths:
       - "lla/src/commands/args.rs"
+      - "lla/src/commands/zsh_completion.rs"
+      - "lla/src/commands/snapshot.rs"
+      - "lla/src/scan/options.rs"
+      - "rust-toolchain.toml"
     branches:
       - main
 
@@ -23,16 +27,14 @@ jobs:
           version: "35.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.71.0
+      - name: Use the repository Rust toolchain
+        run: rustup show active-toolchain
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
       - name: Build lla
-        run: cargo build
+        run: cargo build --locked -p lla
 
       - name: Create completions directory
         run: mkdir -p completions
@@ -40,14 +42,14 @@ jobs:
       - name: Generate completions
         run: |
           # Generate completions for each supported shell
-          cargo run -- completion bash --output completions/lla.bash
-          cargo run -- completion fish --output completions/lla.fish
-          cargo run -- completion zsh --output completions/_lla
-          cargo run -- completion powershell --output completions/lla.ps1
-          cargo run -- completion elvish --output completions/lla.elv
+          target/debug/lla completion bash --output completions/lla.bash
+          target/debug/lla completion fish --output completions/lla.fish
+          target/debug/lla completion zsh --output completions/_lla
+          target/debug/lla completion powershell --output completions/lla.ps1
+          target/debug/lla completion elvish --output completions/lla.elv
 
       - name: Create Pull Request
-        uses: peter-evans/create-pull-request@v5
+        uses: peter-evans/create-pull-request@v7
         with:
           commit-message: "chore: update shell completions"
           title: "chore: update shell completions"

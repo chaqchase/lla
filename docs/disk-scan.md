@@ -8,6 +8,8 @@ lla scan ~/code        # just one folder
 lla scan --report      # print a summary instead of the interactive view
 lla scan --json        # the same data for scripts
 lla scan --no-duplicates   # skip the duplicate search
+lla scan ~/code --save usage.json
+lla scan ~/code --compare usage.json
 ```
 
 In a terminal it opens an interactive view. When the output is piped, or with
@@ -43,7 +45,11 @@ Each item carries a label:
   downloads, toolchains, virtualenvs).
 - **your files**: documents, photos and the like. lla never suggests these.
 
-Anything not touched for three months is flagged as probably unused.
+After 90 days without a change, an item gets an age flag. A development
+environment appears as possibly inactive when both the project and the
+environment have been unchanged that long. Check the project and the rebuild
+instructions before removing anything. Virtual environments, toolchains and
+ambiguous build folders stay under review regardless of age.
 
 ### Developer tools
 
@@ -68,9 +74,45 @@ macOS, `%APPDATA%\Apple Computer\MobileSync\Backup` or
 each backup when it can be read. Remove old ones from Finder or iTunes when you
 can, so the device list there stays in sync.
 
+## Compare disk usage
+
+Save a complete baseline outside the scanned folder. Compare the same roots
+later, even if the project you care about was missing from the top ten.
+
+```bash
+lla scan ~/code --save usage.json
+lla scan ~/code --compare usage.json
+lla scan ~/code --compare usage.json --json
+```
+
+Changes are ranked by absolute byte difference. Project totals exclude nested
+projects. Folder totals include their children, so adding them together would
+count some bytes twice. Each project shows up to three changed folders.
+The JSON comparison includes every changed folder and its project. Small
+files contribute to totals, including files too small to get individual rows.
+
+Saved baselines include folder paths, totals, a timestamp, coverage, volume
+identity and the collection policy. They contain no file contents. lla refuses
+to overwrite an export or compare incompatible roots, volumes or policies.
+Unreadable regions are marked unknown. Older `--json` summaries contain
+only the largest entries, so start with a fresh `--save` baseline.
+
+### Local baselines
+
+Usage history is opt-in per scan. `--remember` keeps the newest ten managed
+baselines unless you set a different limit. Clearing managed baselines leaves
+your exports, scanned files, cleanup history and recovery payloads in place.
+
+```bash
+lla scan ~/code --remember --retain 5
+lla scan --baselines
+lla scan ~/code --compare "$baseline_id"
+lla scan --clear-baselines
+```
+
 ## Duplicates
 
-After the scan, lla looks for large files (1 MB and up) stored more than once in
+After the scan, lla looks for large files (1 MiB and up) stored more than once in
 the scanned folders. It groups them by size, then compares the first and last
 64 KB, and confirms the rest with a SHA-256 of the whole file. The search runs
 in the background, so the view is usable right away; the header shows how far
@@ -103,13 +145,14 @@ Pass `--no-duplicates` to skip the search.
 | `esc` `←` `h` | Go back |
 | `tab` | Next category |
 | `space` | Mark or unmark |
-| `a` | Mark everything cleanable in the list (in Duplicates, every copy but one) |
+| `a` | Mark safe items in the list (in Duplicates, every copy but one) |
 | `u` | Clear marks |
 | `d` | Move marked items (or the current one) to the trash |
+| `Q` | Move to managed quarantine |
 | `D` | Delete marked items for good |
 | `g` | Jump to the biggest part of a folder |
 | `o` | Reveal in Finder, Explorer or your file manager |
-| `f` | Show only cleanable and unused items |
+| `f` | Show only safe items |
 | `s` | Sort by size, age or name |
 | `r` | Scan again |
 | `?` | Help |
@@ -123,6 +166,46 @@ itself), anything above them, and folders such as `~/.ssh` and `~/.config`.
 
 Moving to the trash does not free space until the trash is emptied. The Trash
 category shows what is waiting there.
+
+## Protect files and recover items
+
+lla protects Git repositories, linked worktrees and folders containing
+either. A Swift project can have ordinary build output in `.build`, but a
+worktree inside `.build/review` protects the whole build folder. Pin a file
+or folder for one scan, or save a protection for future cleanup and Explorer
+actions.
+
+```bash
+lla scan ~/code --pin ~/code/app/draft
+lla scan --protect ~/code/app/draft
+lla scan --pins
+lla scan --unprotect ~/code/app/draft
+```
+
+The `a` key selects only safe items in categories and nested folders.
+Duplicates has its own selection rule that preserves a copy. Cleanup waits
+for duplicate verification. If a retained copy changes or disappears, rescan
+before acting. `--no-duplicates` explicitly disables that check. JSON reports
+`duplicate_verification` as `complete`, `incomplete` or `disabled`.
+
+In the confirmation, use the up and down arrows or Page Up and Page Down to
+review the whole list. Pan long paths with the left and right arrows. Check
+the total and each item's action. `DELETE` is irreversible, including for
+items already in Trash. `TRASH` uses your system Trash or Recycle Bin.
+`HOLD` moves an item into lla's managed quarantine. Both moves keep the
+data on disk.
+
+```bash
+lla scan ~/code --quarantine
+lla scan --history
+lla scan --restore "$restore_id"
+```
+
+Press `Q` for managed quarantine in any scan. With `--quarantine`, `d`
+also uses quarantine. History shows individual results, interrupted actions
+and available restore IDs. Managed restores use a different name if the
+original location is occupied. A missing payload cannot be restored.
+Use your file manager for items moved to system Trash.
 
 ## Permissions
 

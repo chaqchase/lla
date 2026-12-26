@@ -16,4 +16,4 @@ parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 dirs = "5.0"
-chrono = "0.4"
+jiff.workspace = true

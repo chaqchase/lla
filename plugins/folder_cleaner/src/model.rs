@@ -73,6 +73,10 @@ pub struct ManifestAction {
     pub completed: bool,
     #[serde(default)]
     pub restored: bool,
+    #[serde(default)]
+    pub quarantined_at: Option<i64>,
+    #[serde(default)]
+    pub purged: bool,
 }
 
 fn default_completed() -> bool {

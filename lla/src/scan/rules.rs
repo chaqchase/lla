@@ -347,6 +347,7 @@ pub struct Rules {
     pub rules: Vec<Rule>,
     by_path: HashMap<PathBuf, usize>,
     protected: HashSet<PathBuf>,
+    pub pins: Vec<PathBuf>,
 }
 
 impl Rules {
@@ -393,6 +394,7 @@ impl Rules {
             rules,
             by_path,
             protected,
+            pins: Vec::new(),
         }
     }
 
@@ -412,8 +414,53 @@ impl Rules {
         None
     }
 
+    pub fn is_pinned(&self, path: &Path) -> bool {
+        self.pins
+            .iter()
+            .any(|pin| pin.starts_with(path) || path.starts_with(pin))
+    }
+
     pub fn is_protected(&self, path: &Path) -> bool {
-        self.protected.contains(path) || path.parent().is_none()
+        self.protected.contains(path)
+            || path.parent().is_none()
+            || self.is_pinned(path)
+            || path
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(".git") || p == ".lla-quarantine")
+    }
+
+    pub fn classify(
+        &self,
+        path: &Path,
+        node: &super::walk::Node,
+        safety: Safety,
+        reason: &'static str,
+    ) -> (Safety, &'static str, bool) {
+        if node.contains_repository {
+            (
+                Safety::Keep,
+                "contains a Git repository or linked worktree",
+                true,
+            )
+        } else if self.is_pinned(path) {
+            (Safety::Keep, "pinned path or enclosing folder", true)
+        } else if node.unreadable > 0 {
+            (
+                Safety::Review,
+                "partially scanned, inspect permissions first",
+                true,
+            )
+        } else if self.is_protected(path) {
+            (Safety::Keep, "protected system or recovery location", true)
+        } else if node.uncertain {
+            (
+                Safety::Review,
+                "unverified build contents, inspect before removing",
+                false,
+            )
+        } else {
+            (safety, reason, false)
+        }
     }
 
     /// Folders outside the home folder worth scanning by default.

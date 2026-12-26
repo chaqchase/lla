@@ -470,7 +470,7 @@ impl KeywordSearchPlugin {
             2 => {
                 let default_filename = format!(
                     "keyword_matches_{}.txt",
-                    chrono::Local::now().format("%Y%m%d_%H%M%S")
+                    jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S")
                 );
                 let theme = LlaDialoguerTheme::default();
                 let input = dialoguer::Input::<String>::with_theme(&theme)

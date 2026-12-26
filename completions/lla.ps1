@@ -21,33 +21,41 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
 
     $completions = @(switch ($command) {
         'lla' {
+            [CompletionResult]::new('--since', 'since', [CompletionResultType]::ParameterName, 'Compare changes against a Git reference')
+            [CompletionResult]::new('--where', 'where', [CompletionResultType]::ParameterName, 'Filter by a plugin field, e.g. ''change_risk_score >= 70''')
             [CompletionResult]::new('--search', 'search', [CompletionResultType]::ParameterName, 'Search file contents with ripgrep for the given pattern')
             [CompletionResult]::new('--search-context', 'search-context', [CompletionResultType]::ParameterName, 'Number of context lines to show before and after matches (default: 2)')
             [CompletionResult]::new('-d', 'd', [CompletionResultType]::ParameterName, 'Set the depth for tree listing (default from config)')
             [CompletionResult]::new('--depth', 'depth', [CompletionResultType]::ParameterName, 'Set the depth for tree listing (default from config)')
             [CompletionResult]::new('--hyperlink', 'hyperlink', [CompletionResultType]::ParameterName, 'Emit OSC 8 file hyperlinks (always, auto, never)')
             [CompletionResult]::new('--color', 'color', [CompletionResultType]::ParameterName, 'Control ANSI colors. Use always for pipes and previews')
-            [CompletionResult]::new('-s', 's', [CompletionResultType]::ParameterName, 'Sort files by name, size, or date')
-            [CompletionResult]::new('--sort', 'sort', [CompletionResultType]::ParameterName, 'Sort files by name, size, or date')
+            [CompletionResult]::new('-s', 's', [CompletionResultType]::ParameterName, 'Sort files by name, size, date or a sortable plugin field')
+            [CompletionResult]::new('--sort', 'sort', [CompletionResultType]::ParameterName, 'Sort files by name, size, date or a sortable plugin field')
             [CompletionResult]::new('-f', 'f', [CompletionResultType]::ParameterName, 'Filter files by name or extension')
             [CompletionResult]::new('--filter', 'filter', [CompletionResultType]::ParameterName, 'Filter files by name or extension')
             [CompletionResult]::new('--preset', 'preset', [CompletionResultType]::ParameterName, 'Apply a named filter preset defined in your config')
             [CompletionResult]::new('--size', 'size', [CompletionResultType]::ParameterName, 'Filter by file size (e.g., ''>10M'', ''5K..2G'')')
             [CompletionResult]::new('--modified', 'modified', [CompletionResultType]::ParameterName, 'Filter by modified time (e.g., ''<7d'', ''2023-01-01..2023-12-31'')')
             [CompletionResult]::new('--created', 'created', [CompletionResultType]::ParameterName, 'Filter by creation time using the same syntax as --modified')
-            [CompletionResult]::new('--refine', 'refine', [CompletionResultType]::ParameterName, 'Refine a previous listing (or cache) without re-walking the filesystem using additional filters')
-            [CompletionResult]::new('--enable-plugin', 'enable-plugin', [CompletionResultType]::ParameterName, 'Enable specific plugins')
+            [CompletionResult]::new('--refine', 'refine', [CompletionResultType]::ParameterName, 'Apply an additional filter to this listing')
+            [CompletionResult]::new('--enable-plugin', 'enable-plugin', [CompletionResultType]::ParameterName, 'Enable a plugin for this invocation (repeatable)')
             [CompletionResult]::new('--search-pipe', 'search-pipe', [CompletionResultType]::ParameterName, 'After --search finishes, run plugin action(s) on matching files (syntax: plugin:action[:arg...])')
-            [CompletionResult]::new('--disable-plugin', 'disable-plugin', [CompletionResultType]::ParameterName, 'Disable specific plugins')
+            [CompletionResult]::new('--disable-plugin', 'disable-plugin', [CompletionResultType]::ParameterName, 'Disable a plugin for this invocation (repeatable)')
             [CompletionResult]::new('--plugins-dir', 'plugins-dir', [CompletionResultType]::ParameterName, 'Specify the plugins directory')
             [CompletionResult]::new('--permission-format', 'permission-format', [CompletionResultType]::ParameterName, 'Format for displaying permissions (symbolic, octal, binary, verbose, compact)')
-            [CompletionResult]::new('--date-format', 'date-format', [CompletionResultType]::ParameterName, 'Format absolute dates in long format using chrono strftime syntax (e.g., ''%Y-%m-%d %H:%M'')')
+            [CompletionResult]::new('--date-format', 'date-format', [CompletionResultType]::ParameterName, 'Format absolute dates in long format using strftime syntax (e.g., ''%Y-%m-%d %H:%M'')')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('-V', 'V', [CompletionResultType]::ParameterName, 'Print version information')
             [CompletionResult]::new('--version', 'version', [CompletionResultType]::ParameterName, 'Print version information')
             [CompletionResult]::new('--license', 'license', [CompletionResultType]::ParameterName, 'Print the MIT license')
-            [CompletionResult]::new('--json', 'json', [CompletionResultType]::ParameterName, 'Output a single JSON array')
+            [CompletionResult]::new('--changed', 'changed', [CompletionResultType]::ParameterName, 'Select Git changes, including untracked files')
+            [CompletionResult]::new('--explore', 'explore', [CompletionResultType]::ParameterName, 'Browse folders, preview and manage files interactively')
+            [CompletionResult]::new('--watch', 'watch', [CompletionResultType]::ParameterName, 'Refresh listings on changes, or stream --ndjson events')
+            [CompletionResult]::new('--strict', 'strict', [CompletionResultType]::ParameterName, 'Fail on incomplete traversal, including safety limits')
+            [CompletionResult]::new('--print0', 'print0', [CompletionResultType]::ParameterName, 'Write selected paths separated by NUL')
+            [CompletionResult]::new('--builtin', 'builtin', [CompletionResultType]::ParameterName, 'Use a built-in command instead of a shortcut')
+            [CompletionResult]::new('--json', 'json', [CompletionResultType]::ParameterName, 'List as one JSON array. With --search, stream ripgrep events')
             [CompletionResult]::new('--ndjson', 'ndjson', [CompletionResultType]::ParameterName, 'Output newline-delimited JSON (one object per line)')
             [CompletionResult]::new('--csv', 'csv', [CompletionResultType]::ParameterName, 'Output CSV with header row')
             [CompletionResult]::new('--pretty', 'pretty', [CompletionResultType]::ParameterName, 'Pretty print JSON (only applies to --json)')
@@ -122,6 +130,9 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
             [CompletionResult]::new('diff', 'diff', [CompletionResultType]::ParameterValue, 'Compare two directories or a directory against a git reference')
             [CompletionResult]::new('jump', 'jump', [CompletionResultType]::ParameterValue, 'Jump to a bookmarked or recent directory')
             [CompletionResult]::new('scan', 'scan', [CompletionResultType]::ParameterValue, 'See what is filling your disk and clean it up')
+            [CompletionResult]::new('snapshot', 'snapshot', [CompletionResultType]::ParameterValue, 'Save or compare directory inventories outside Git')
+            [CompletionResult]::new('project', 'project', [CompletionResultType]::ParameterValue, 'Summarize dependencies, toolchains, Git and storage')
+            [CompletionResult]::new('doctor', 'doctor', [CompletionResultType]::ParameterValue, 'Inspect setup and dependencies without changing settings')
             [CompletionResult]::new('install', 'install', [CompletionResultType]::ParameterValue, 'Install a plugin')
             [CompletionResult]::new('plugin', 'plugin', [CompletionResultType]::ParameterValue, 'Run actions or inspect Plugin Platform v3 packages')
             [CompletionResult]::new('list-plugins', 'list-plugins', [CompletionResultType]::ParameterValue, 'List all available plugins')
@@ -129,7 +140,7 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
             [CompletionResult]::new('init', 'init', [CompletionResultType]::ParameterValue, 'Initialize the configuration file')
             [CompletionResult]::new('config', 'config', [CompletionResultType]::ParameterValue, 'View or modify configuration')
             [CompletionResult]::new('update', 'update', [CompletionResultType]::ParameterValue, 'Update installed plugins')
-            [CompletionResult]::new('upgrade', 'upgrade', [CompletionResultType]::ParameterValue, 'Upgrade the lla CLI to the latest (or specified) release')
+            [CompletionResult]::new('upgrade', 'upgrade', [CompletionResultType]::ParameterValue, 'Upgrade lla or switch between stable and preview releases')
             [CompletionResult]::new('clean', 'clean', [CompletionResultType]::ParameterValue, 'This command will clean up invalid plugins')
             [CompletionResult]::new('shortcut', 'shortcut', [CompletionResultType]::ParameterValue, 'Manage command shortcuts')
             [CompletionResult]::new('completion', 'completion', [CompletionResultType]::ParameterValue, 'Generate shell completion scripts')
@@ -140,6 +151,7 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
         }
         'lla;diff' {
             [CompletionResult]::new('--git-ref', 'git-ref', [CompletionResultType]::ParameterName, 'Git reference to compare against (default: HEAD)')
+            [CompletionResult]::new('--exact', 'exact', [CompletionResultType]::ParameterName, 'Compare contents of equal-sized files')
             [CompletionResult]::new('--git', 'git', [CompletionResultType]::ParameterName, 'Compare the directory against a git reference instead of another directory')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
@@ -157,10 +169,61 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
             break
         }
         'lla;scan' {
-            [CompletionResult]::new('--top', 'top', [CompletionResultType]::ParameterName, 'How many items to list per section in the summary (default: 10)')
+            [CompletionResult]::new('--top', 'top', [CompletionResultType]::ParameterName, 'Limit each summary section (default: 10)')
+            [CompletionResult]::new('--pin', 'pin', [CompletionResultType]::ParameterName, 'Protect a path during this scan (repeatable)')
+            [CompletionResult]::new('--protect', 'protect', [CompletionResultType]::ParameterName, 'Persistently protect a file or folder')
+            [CompletionResult]::new('--unprotect', 'unprotect', [CompletionResultType]::ParameterName, 'Remove a persistent pin')
+            [CompletionResult]::new('--restore', 'restore', [CompletionResultType]::ParameterName, 'Restore a managed quarantine item without overwriting')
+            [CompletionResult]::new('--save', 'save', [CompletionResultType]::ParameterName, 'Save uncapped usage totals to a new file')
+            [CompletionResult]::new('--compare', 'compare', [CompletionResultType]::ParameterName, 'Compare this scan with a saved usage baseline')
+            [CompletionResult]::new('--retain', 'retain', [CompletionResultType]::ParameterName, 'Keep the newest N managed baselines (default: 10)')
             [CompletionResult]::new('--report', 'report', [CompletionResultType]::ParameterName, 'Print a summary instead of opening the interactive view')
             [CompletionResult]::new('--json', 'json', [CompletionResultType]::ParameterName, 'Print the results as JSON')
-            [CompletionResult]::new('--no-duplicates', 'no-duplicates', [CompletionResultType]::ParameterName, 'Skip looking for duplicate files after the scan')
+            [CompletionResult]::new('--no-duplicates', 'no-duplicates', [CompletionResultType]::ParameterName, 'Skip duplicate verification')
+            [CompletionResult]::new('--quarantine', 'quarantine', [CompletionResultType]::ParameterName, 'Use managed quarantine instead of system Trash for d')
+            [CompletionResult]::new('--pins', 'pins', [CompletionResultType]::ParameterName, 'List persistent protections')
+            [CompletionResult]::new('--history', 'history', [CompletionResultType]::ParameterName, 'Show cleanup results and available restore IDs')
+            [CompletionResult]::new('--remember', 'remember', [CompletionResultType]::ParameterName, 'Save a managed baseline for this scan')
+            [CompletionResult]::new('--baselines', 'baselines', [CompletionResultType]::ParameterName, 'List local disk usage baselines')
+            [CompletionResult]::new('--clear-baselines', 'clear-baselines', [CompletionResultType]::ParameterName, 'Clear managed usage baselines, keeping recovery data')
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;snapshot' {
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('save', 'save', [CompletionResultType]::ParameterValue, 'Save metadata, optionally including content hashes')
+            [CompletionResult]::new('diff', 'diff', [CompletionResultType]::ParameterValue, 'Compare an inventory with a directory or another snapshot')
+            [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
+            break
+        }
+        'lla;snapshot;save' {
+            [CompletionResult]::new('-o', 'o', [CompletionResultType]::ParameterName, 'o')
+            [CompletionResult]::new('--output', 'output', [CompletionResultType]::ParameterName, 'output')
+            [CompletionResult]::new('--hash', 'hash', [CompletionResultType]::ParameterName, 'Read and hash regular files')
+            [CompletionResult]::new('--json', 'json', [CompletionResultType]::ParameterName, 'Print a JSON summary')
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;snapshot;diff' {
+            [CompletionResult]::new('--json', 'json', [CompletionResultType]::ParameterName, 'Print a JSON summary')
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;snapshot;help' {
+            break
+        }
+        'lla;project' {
+            [CompletionResult]::new('--json', 'json', [CompletionResultType]::ParameterName, 'Show project data as JSON')
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;doctor' {
+            [CompletionResult]::new('--json', 'json', [CompletionResultType]::ParameterName, 'Print diagnostic records as JSON')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
             break
@@ -168,7 +231,8 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
         'lla;install' {
             [CompletionResult]::new('--git', 'git', [CompletionResultType]::ParameterName, 'Install a plugin from a GitHub repository URL')
             [CompletionResult]::new('--dir', 'dir', [CompletionResultType]::ParameterName, 'Install a plugin from a local directory')
-            [CompletionResult]::new('--prebuilt', 'prebuilt', [CompletionResultType]::ParameterName, 'Install plugins from the latest prebuilt release (default)')
+            [CompletionResult]::new('--all', 'all', [CompletionResultType]::ParameterName, 'Explicitly install every plugin in the selected source')
+            [CompletionResult]::new('--prebuilt', 'prebuilt', [CompletionResultType]::ParameterName, 'Install prebuilt plugins for this release channel (default)')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
             break
@@ -182,9 +246,45 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
             [CompletionResult]::new('--args', 'args', [CompletionResultType]::ParameterName, 'Arguments for the plugin action (alternative to positional)')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('search', 'search', [CompletionResultType]::ParameterValue, 'Search the bundled and installed plugin catalogs offline')
+            [CompletionResult]::new('fields', 'fields', [CompletionResultType]::ParameterValue, 'List typed plugin fields available for --sort and --where')
+            [CompletionResult]::new('doctor', 'doctor', [CompletionResultType]::ParameterValue, 'Load plugins and check their runtime contracts')
+            [CompletionResult]::new('remove', 'remove', [CompletionResultType]::ParameterValue, 'Remove a managed plugin package and retain its data')
+            [CompletionResult]::new('info', 'info', [CompletionResultType]::ParameterValue, 'Inspect an installed package without running plugin code')
+            [CompletionResult]::new('permissions', 'permissions', [CompletionResultType]::ParameterValue, 'Show declared permissions without running plugin code')
             [CompletionResult]::new('run', 'run', [CompletionResultType]::ParameterValue, 'Run a typed plugin action')
             [CompletionResult]::new('migrate', 'migrate', [CompletionResultType]::ParameterValue, 'Migrate official v1/v2 plugins to API v3')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
+            break
+        }
+        'lla;plugin;search' {
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;plugin;fields' {
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;plugin;doctor' {
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;plugin;remove' {
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;plugin;info' {
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
+            break
+        }
+        'lla;plugin;permissions' {
+            [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
+            [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
             break
         }
         'lla;plugin;run' {
@@ -194,7 +294,7 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
             break
         }
         'lla;plugin;migrate' {
-            [CompletionResult]::new('--prebuilt', 'prebuilt', [CompletionResultType]::ParameterName, 'Use the official 0.6.0 prebuilt plugin bundle')
+            [CompletionResult]::new('--prebuilt', 'prebuilt', [CompletionResultType]::ParameterName, 'Use the official prebuilt plugin bundle')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
             break
@@ -233,6 +333,7 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
             break
         }
         'lla;config;diff' {
+            [CompletionResult]::new('--exact', 'exact', [CompletionResultType]::ParameterName, 'Compare contents of equal-sized files')
             [CompletionResult]::new('--default', 'default', [CompletionResultType]::ParameterName, 'Diff against the built-in defaults')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')
@@ -247,8 +348,9 @@ Register-ArgumentCompleter -Native -CommandName 'lla' -ScriptBlock {
             break
         }
         'lla;upgrade' {
-            [CompletionResult]::new('-v', 'v', [CompletionResultType]::ParameterName, 'Upgrade to a specific release tag (defaults to the latest release)')
-            [CompletionResult]::new('--version', 'version', [CompletionResultType]::ParameterName, 'Upgrade to a specific release tag (defaults to the latest release)')
+            [CompletionResult]::new('--channel', 'channel', [CompletionResultType]::ParameterName, 'Choose a channel (defaults to the running build''s channel)')
+            [CompletionResult]::new('-v', 'v', [CompletionResultType]::ParameterName, 'Install an exact release tag instead of selecting a channel')
+            [CompletionResult]::new('--version', 'version', [CompletionResultType]::ParameterName, 'Install an exact release tag instead of selecting a channel')
             [CompletionResult]::new('--path', 'path', [CompletionResultType]::ParameterName, 'Install location for the lla binary (defaults to the current executable path)')
             [CompletionResult]::new('-h', 'h', [CompletionResultType]::ParameterName, 'Print help information')
             [CompletionResult]::new('--help', 'help', [CompletionResultType]::ParameterName, 'Print help information')

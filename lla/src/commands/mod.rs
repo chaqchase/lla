@@ -1,10 +1,16 @@
 pub mod args;
+pub mod changes;
 pub mod command_handler;
 pub mod diff;
 pub mod file_utils;
 pub mod init_wizard;
+pub mod inspect;
 pub mod jump;
+pub mod output;
 pub mod plugin_utils;
 pub mod search;
+pub mod selection;
 pub mod shell_init;
+pub mod snapshot;
+pub mod watch;
 pub mod zsh_completion;

@@ -1,10 +1,8 @@
 use crate::commands::args::{Args, Command, InstallSource, ShortcutAction};
 use crate::commands::diff;
-use crate::commands::file_utils::list_directory;
 use crate::commands::init_wizard;
 use crate::commands::jump;
 use crate::commands::plugin_utils::{handle_plugin_action, list_plugins, use_plugins};
-use crate::commands::search::run_search;
 use crate::commands::zsh_completion::fix_zsh_completion;
 use crate::config::{self, Config, ShortcutCommand};
 use crate::error::{LlaError, Result};
@@ -22,7 +20,8 @@ fn command_requires_dynamic_plugins(args: &Args) -> bool {
     let plugin_command = matches!(
         &args.command,
         Some(
-            Command::Install(_)
+            Command::Install(..)
+                | Command::PluginRemove(_)
                 | Command::Update(_)
                 | Command::ListPlugins
                 | Command::Use
@@ -142,12 +141,30 @@ pub fn handle_command(
         Some(Command::ThemePull) => crate::theme::pull_themes(&color_state),
         Some(Command::ThemeInstall(path)) => crate::theme::install_themes(path, &color_state),
         Some(Command::ThemePreview(name)) => crate::theme::preview_theme(name),
-        Some(Command::Shortcut(action)) => handle_shortcut_action(action, config, &color_state),
-        Some(Command::Install(source)) => handle_install(source, args),
+        Some(Command::Shortcut(action)) => {
+            // A management command may persist its changes. Never copy the
+            // active directory's project overrides to the user's defaults.
+            if matches!(
+                action,
+                ShortcutAction::List | ShortcutAction::Run(..) | ShortcutAction::Export(_)
+            ) {
+                handle_shortcut_action(action, config, &color_state)
+            } else {
+                let mut global = Config::load(&Config::get_config_path())?;
+                handle_shortcut_action(action, &mut global, &color_state)
+            }
+        }
+        Some(Command::Install(source, selection)) => {
+            selection.check_terminal()?;
+            handle_install(source, args)
+        }
         Some(Command::Upgrade(options)) => crate::installer::upgrade_cli(args, options),
         Some(Command::Update(plugin_name)) => {
             let installer = PluginInstaller::new(&args.plugins_dir, args);
-            installer.update_plugins(plugin_name.as_deref())
+            let name = plugin_name
+                .as_deref()
+                .map(|n| config.resolve_plugin_alias(n));
+            installer.update_plugins(name.as_deref())
         }
         Some(Command::ListPlugins) => list_plugins(plugin_manager),
         Some(Command::Use) => use_plugins(plugin_manager),
@@ -210,21 +227,34 @@ pub fn handle_command(
             let resolved = config.resolve_plugin_alias(plugin_name);
             plugin_manager.print_manifest(&resolved, false)
         }
+        Some(Command::PluginSearch(term)) => crate::plugin::catalog::display(
+            &config.plugin_search_paths(Some(&args.plugins_dir)),
+            Some(term),
+            config,
+        ),
+        Some(Command::PluginFields) => crate::plugin::catalog::display(
+            &config.plugin_search_paths(Some(&args.plugins_dir)),
+            None,
+            config,
+        ),
+        Some(Command::PluginRemove(name)) => PluginInstaller::new(&args.plugins_dir, args)
+            .remove_plugin(&config.resolve_plugin_alias(name), config),
         Some(Command::PluginPermissions(plugin_name)) => {
             let resolved = config.resolve_plugin_alias(plugin_name);
             plugin_manager.print_manifest(&resolved, true)
         }
+        Some(Command::Doctor(json)) => {
+            let mut effective = config.clone();
+            effective.plugins_dir.clone_from(&args.plugins_dir);
+            super::inspect::doctor(&effective, *json, config_error.as_ref())
+        }
+        Some(Command::Project(path, json)) => super::inspect::project(path, *json),
+        Some(Command::Snapshot(action)) => super::snapshot::run(action),
         Some(Command::Jump(action)) => jump::handle_jump(action, config),
         Some(Command::Scan(options)) => crate::scan::run(options.clone()),
         Some(Command::ShellInit(shell)) => crate::commands::shell_init::run(shell),
         Some(Command::Clean) => unreachable!(),
-        None => {
-            if args.search.is_some() {
-                run_search(args, config, plugin_manager)
-            } else {
-                list_directory(args, config, plugin_manager, config_error)
-            }
-        }
+        None => unreachable!("listings are handled by the output loop"),
     }
 }
 

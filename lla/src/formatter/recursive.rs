@@ -4,13 +4,12 @@ use crate::error::Result;
 use crate::plugin::PluginManager;
 use crate::theme::{self, ColorValue};
 use crate::utils::color;
-use chrono::{DateTime, Local};
+use crate::utils::dates::local_time;
 use colored::*;
 use lla_plugin_interface::proto::DecoratedEntry;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
 
 pub struct RecursiveFormatter {
     pub show_icons: bool,
@@ -22,9 +21,9 @@ impl RecursiveFormatter {
     }
 
     fn format_date(timestamp: u64) -> ColoredString {
-        let datetime = UNIX_EPOCH + Duration::from_secs(timestamp);
-        let datetime: DateTime<Local> = DateTime::from(datetime);
-        let date_str = datetime.format("%Y-%m-%d %H:%M").to_string();
+        let date_str = local_time(timestamp)
+            .map(|ts| ts.strftime("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "-".to_string());
         let color = theme::color_value_to_color(&ColorValue::Named("bright black".to_string()));
         date_str.color(color)
     }

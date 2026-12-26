@@ -1,8 +1,7 @@
 # Filtering and search
 
 Use filters to select directory entries before formatting them. Use content
-search to find matching text inside files. Content search has a deliberately
-narrower set of compatible listing filters, documented below.
+search to find matching text inside files. Selection happens before presentation.
 
 ## Sort entries
 
@@ -14,7 +13,7 @@ lla --sort-natural
 lla --sort-case-sensitive
 ```
 
-`--sort` accepts `name`, `size`, or `date`. Natural sorting orders numbered names
+`--sort` accepts `name`, `size`, `date` or a sortable field shown by `lla plugin fields`. Natural sorting orders numbered names
 such as `2.txt` before `10.txt`.
 
 ## Filter names and extensions
@@ -92,12 +91,11 @@ Define a reusable preset in `~/.config/lla/config.toml`:
 [filter.presets.rust_sources]
 description = "Rust source files changed in the last week"
 filter = ".rs"
-modified = "<7d"
+modified = ">7d"
 ```
 
 Apply it with `lla --preset rust_sources`. Repeat `--refine <filter>` to apply
-additional name or path filters sequentially after the normal listing and
-plugin-decoration pipeline. Every refinement must match. Refinements always
+additional filters before display and plugin decoration. Every refinement must match. Refinements always
 apply to a fresh walk of the filesystem; no listing is cached between runs.
 
 ## Search file contents
@@ -114,25 +112,14 @@ Content search uses literal matching by default. Prefix the pattern with
 `regex:` to enable regular expressions. Human output includes file paths, line
 numbers, themed syntax highlighting, context, and match indicators.
 
-Search honors case sensitivity, configured hidden-file behavior,
-`--no-dotfiles`, and `--almost-all`. `--dotfiles-only` is not applied.
-`--filter` is applied only when it is a simple extension such as `.rs` or a
-`glob:` pattern. A single preset can supply one of those compatible name
-filters, but preset size, date, and refinement criteria are ignored. Multiple
-preset name filters are combined into an expression that search does not map to
-ripgrep. `--dirs-only` and `--no-files` return no search results because ripgrep
-searches file contents. Size/date flags, refinements, complex name expressions,
-and the other entry-type filters are not applied to content search.
-
-Search currently always applies Git ignore rules, including when
-`--no-gitignore` is supplied. Configured `exclude_paths` reliably match when the
-search root is absolute; with a relative root such as `.`, absolute configured
-exclusions may not match the walker paths. Use an absolute search root when
-those exclusions matter:
+Search applies the same name, type, size, time, preset, exclusion, refinement and depth rules to relative and absolute roots. It respects Git ignore files by default. Use `--no-gitignore` to include ignored paths. The walker skips Git internals. Directory-only selection produces no matches. Use `--changed` to search the Git selection.
 
 ```bash
-lla "$(pwd)" --search "TODO"
+lla src --search TODO -f '.rs OR .toml'
+lla src --search '-TODO' --no-gitignore --modified '>7d'
 ```
+
+Matching uses bounded batches. An empty selection searches no files. A missing `rg` executable, invalid pattern or read error produces a diagnostic. A partial or failed search suppresses automatic actions. The action receives each matching path once.
 
 Search supports JSON, NDJSON, and CSV, but their search-specific records differ
 from listing records. See [Search results](machine-output.md#search-results).

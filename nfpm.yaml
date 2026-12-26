@@ -9,8 +9,8 @@ description: |
   Blazing fast and highly customizable ls replacement with superpowers.
 homepage: "https://github.com/chaqchase/lla"
 license: "MIT"
-provides:
-  - lla
+rpm:
+  arch: "${RPM_ARCH}"
 contents:
   - src: "${BINARY_PATH}"
     dst: "/usr/bin/lla"

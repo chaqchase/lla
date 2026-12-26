@@ -13,7 +13,11 @@ use std::str;
 use unicode_width::UnicodeWidthStr;
 
 pub fn run(diff: DiffCommand) -> Result<()> {
-    let DiffCommand { left, target } = diff;
+    let DiffCommand {
+        left,
+        target,
+        exact,
+    } = diff;
     let left_entry = resolve_path(&left)?;
 
     match target {
@@ -21,7 +25,7 @@ pub fn run(diff: DiffCommand) -> Result<()> {
             let right_entry = resolve_path(&right)?;
             match (left_entry.kind, right_entry.kind) {
                 (PathKind::Directory, PathKind::Directory) => {
-                    diff_directories(&left_entry.path, &right_entry.path)
+                    diff_directories(&left_entry.path, &right_entry.path, exact)
                 }
                 (PathKind::File, PathKind::File) => diff_files(&left_entry.path, &right_entry.path),
                 (PathKind::Directory, PathKind::File) => Err(LlaError::Other(format!(
@@ -87,11 +91,50 @@ fn resolve_path(path: &str) -> Result<ResolvedPath> {
     })
 }
 
-fn diff_directories(left: &Path, right: &Path) -> Result<()> {
+fn equal_files(a: &Path, b: &Path) -> Result<bool> {
+    use std::io::Read;
+    let ma = a.symlink_metadata()?;
+    let mb = b.symlink_metadata()?;
+    if ma.is_symlink() || mb.is_symlink() {
+        return Ok(ma.is_symlink() && mb.is_symlink() && fs::read_link(a)? == fs::read_link(b)?);
+    }
+    if !ma.is_file() || !mb.is_file() {
+        return Err(LlaError::Other(format!(
+            "Cannot compare special file {}",
+            a.display()
+        )));
+    }
+    let (mut x, mut y) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut l, mut r) = ([0u8; 32768], [0u8; 32768]);
+    loop {
+        let n = x.read(&mut l)?;
+        if n == 0 {
+            return Ok(y.read(&mut r)? == 0);
+        }
+        y.read_exact(&mut r[..n])?;
+        if l[..n] != r[..n] {
+            return Ok(false);
+        }
+    }
+}
+fn diff_directories(left: &Path, right: &Path, exact: bool) -> Result<()> {
     let left_entries = collect_local_entries(left)?;
     let right_entries = collect_local_entries(right)?;
 
+    let mut changed = BTreeSet::new();
+    if exact {
+        for (key, size) in &left_entries {
+            if right_entries.get(key) == Some(size)
+                && !equal_files(&left.join(key), &right.join(key))?
+            {
+                changed.insert(key.clone());
+            }
+        }
+    } else {
+        println!("Paths and sizes only. Use --exact to compare contents.");
+    }
     render_diff(
+        &changed,
         &left.display().to_string(),
         &right.display().to_string(),
         left_entries,
@@ -100,13 +143,36 @@ fn diff_directories(left: &Path, right: &Path) -> Result<()> {
 }
 
 fn diff_directory_with_git(left: &Path, reference: &str) -> Result<()> {
-    let left_entries = collect_local_entries(left)?;
+    let mut left_entries = collect_local_entries(left)?;
     let git_entries = collect_git_entries(left, reference)?;
+    // A tracked file can be covered by an ignore rule added after the commit.
+    for name in git_entries
+        .keys()
+        .filter(|name| !left_entries.contains_key(*name))
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        if Path::new(&name)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(LlaError::Other("Invalid Git path".into()));
+        }
+        match left.join(&name).symlink_metadata() {
+            Ok(meta) if !meta.is_dir() => {
+                left_entries.insert(name, meta.len());
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
 
     // When comparing against git we treat the git reference as the "left"/baseline
     // side so that additions/removals are reported from the perspective of the
     // working tree (i.e. files that exist locally but not in git show up as added).
+    let changed = super::changes::since_paths(left, reference)?;
     render_diff(
+        &changed,
         &format!("git:{}", reference),
         &left.display().to_string(),
         git_entries,
@@ -129,7 +195,7 @@ fn diff_files(left: &Path, right: &Path) -> Result<()> {
 
 fn diff_file_with_git(path: &Path, reference: &str) -> Result<()> {
     let repo_root = git_repo_root(path)?;
-    verify_git_reference(&repo_root, reference)?;
+    let oid = super::changes::reference(&repo_root, reference)?;
     let relative = path.strip_prefix(&repo_root).map_err(|_| {
         LlaError::Other(format!(
             "File '{}' is outside the git repository",
@@ -137,8 +203,7 @@ fn diff_file_with_git(path: &Path, reference: &str) -> Result<()> {
         ))
     })?;
     let git_path = to_git_path(relative);
-    let (baseline_bytes, missing_baseline) = match read_git_blob(&repo_root, reference, &git_path)?
-    {
+    let (baseline_bytes, missing_baseline) = match read_git_blob(&repo_root, &oid, &git_path)? {
         Some(bytes) => (bytes, false),
         None => (Vec::new(), true),
     };
@@ -164,6 +229,7 @@ fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
 fn read_git_blob(repo_root: &Path, reference: &str, git_path: &str) -> Result<Option<Vec<u8>>> {
     let spec = format!("{}:{}", reference, git_path);
     let ls_output = Command::new("git")
+        .arg("--literal-pathspecs")
         .arg("ls-tree")
         .arg(reference)
         .arg("--")
@@ -195,23 +261,6 @@ fn read_git_blob(repo_root: &Path, reference: &str, git_path: &str) -> Result<Op
     Ok(Some(output.stdout))
 }
 
-fn verify_git_reference(repo_root: &Path, reference: &str) -> Result<()> {
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--verify")
-        .arg(reference)
-        .current_dir(repo_root)
-        .output()?;
-    if !output.status.success() {
-        return Err(LlaError::Other(format!(
-            "Git reference '{}' is invalid: {}",
-            reference,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(())
-}
-
 fn render_file_diff(
     left_label: &str,
     right_label: &str,
@@ -219,10 +268,7 @@ fn render_file_diff(
     right_bytes: &[u8],
     note: Option<&str>,
 ) -> Result<()> {
-    println!(
-        "{}",
-        format!("Comparing {} → {}", left_label, right_label).bold()
-    );
+    print_comparison(left_label, right_label);
     if let Some(note) = note {
         println!("{}", note.italic());
     }
@@ -372,7 +418,14 @@ fn collect_local_entries(root: &Path) -> Result<BTreeMap<String, u64>> {
                 ))
             })?;
 
-        let path_string = rel.to_string_lossy().replace('\\', "/");
+        let path_string = rel
+            .to_str()
+            .ok_or_else(|| LlaError::Other("Cannot compare a non-UTF-8 path".into()))?;
+        let path_string = if cfg!(windows) {
+            path_string.replace('\\', "/")
+        } else {
+            path_string.to_owned()
+        };
         entries.insert(path_string, metadata.len());
     }
 
@@ -407,11 +460,14 @@ fn collect_git_entries(root: &Path, reference: &str) -> Result<BTreeMap<String, 
         relative_git_path.clone()
     };
 
+    let oid = super::changes::reference(&repo_root, reference)?;
     let output = Command::new("git")
+        .arg("--literal-pathspecs")
         .arg("ls-tree")
         .arg("-r")
         .arg("--long")
-        .arg(reference)
+        .arg("-z")
+        .arg(oid)
         .arg("--")
         .arg(&filter_arg)
         .current_dir(&repo_root)
@@ -425,7 +481,7 @@ fn collect_git_entries(root: &Path, reference: &str) -> Result<BTreeMap<String, 
     }
 
     let mut entries = BTreeMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(&output.stdout).split('\0') {
         if line.trim().is_empty() {
             continue;
         }
@@ -500,18 +556,20 @@ fn relativize_git_path(path: &str, prefix: &str) -> Option<String> {
         .map(|stripped| stripped.to_string())
 }
 
+pub(super) fn print_comparison(left: &str, right: &str) {
+    println!("{}", format!("Comparing {left} → {right}").bold());
+}
+
 fn render_diff(
+    changed: &BTreeSet<String>,
     left_label: &str,
     right_label: &str,
     left: BTreeMap<String, u64>,
     right: BTreeMap<String, u64>,
 ) -> Result<()> {
-    println!(
-        "{}",
-        format!("Comparing {} → {}", left_label, right_label).bold()
-    );
+    print_comparison(left_label, right_label);
 
-    let rows = build_rows(left, right);
+    let rows = build_rows_with_changes(left, right, changed);
     if rows.is_empty() {
         println!("No differences found.");
         return Ok(());
@@ -523,7 +581,11 @@ fn render_diff(
     Ok(())
 }
 
-fn build_rows(left: BTreeMap<String, u64>, right: BTreeMap<String, u64>) -> Vec<DiffRow> {
+fn build_rows_with_changes(
+    left: BTreeMap<String, u64>,
+    right: BTreeMap<String, u64>,
+    changed: &BTreeSet<String>,
+) -> Vec<DiffRow> {
     let mut rows = Vec::new();
     let mut keys = BTreeSet::new();
     keys.extend(left.keys().cloned());
@@ -532,7 +594,7 @@ fn build_rows(left: BTreeMap<String, u64>, right: BTreeMap<String, u64>) -> Vec<
     for key in keys {
         match (left.get(&key), right.get(&key)) {
             (Some(l_size), Some(r_size)) => {
-                if l_size != r_size {
+                if l_size != r_size || changed.contains(&key) {
                     rows.push(DiffRow {
                         status: DiffStatus::Modified,
                         path: key,

@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 lla_plugin_sdk = { path = "../../sdk" }
+lla_plugin_utils = { path = "../../utils" }
 
 [dev-dependencies]
 tempfile.workspace = true

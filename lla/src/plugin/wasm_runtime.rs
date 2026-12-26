@@ -7,13 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
-use wasmtime_wasi::{
-    DirPerms, FilePerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
+use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi_http::{
+    default_hooks, Error as HttpError, RequestOptions, Result as HttpResult, WasiBody, WasiHttpCtx,
+    WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
 };
-use wasmtime_wasi_http::p2::{
-    self as wasi_http, HttpResult, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
-};
-use wasmtime_wasi_http::WasiHttpCtx;
 
 wasmtime::component::bindgen!({
     // Keep the WIT inside this crate: `cargo package` verifies the crate from
@@ -58,20 +56,28 @@ struct DomainAllowlist {
     domains: std::collections::HashSet<String>,
 }
 
+type BodyResult = Box<dyn std::future::Future<Output = HttpResult<()>> + Send>;
+type HttpResponse = Box<
+    dyn std::future::Future<Output = HttpResult<(hyper::Response<WasiBody>, BodyResult)>> + Send,
+>;
+
+impl DomainAllowlist {
+    fn allows(&self, uri: &hyper::Uri) -> bool {
+        uri.host().is_some_and(|host| self.domains.contains(host))
+    }
+}
+
 impl WasiHttpHooks for DomainAllowlist {
     fn send_request(
         &mut self,
-        request: hyper::Request<wasi_http::body::HyperOutgoingBody>,
-        config: wasi_http::types::OutgoingRequestConfig,
-    ) -> HttpResult<wasi_http::types::HostFutureIncomingResponse> {
-        let allowed = request
-            .uri()
-            .host()
-            .is_some_and(|host| self.domains.contains(host));
-        if !allowed {
-            return Err(wasi_http::bindings::http::types::ErrorCode::DestinationNotFound.into());
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        body_result: BodyResult,
+    ) -> HttpResponse {
+        if !self.allows(request.uri()) {
+            return Box::new(async { Err(HttpError::DestinationNotFound) });
         }
-        Ok(wasi_http::default_send_request(request, config))
+        default_hooks().send_request(request, options, body_result)
     }
 }
 
@@ -239,18 +245,13 @@ fn build_store(
         .join(&manifest.plugin.name);
     std::fs::create_dir_all(&data_root)?;
     wasi.env("LLA_PLUGIN_DATA_DIR", "/data");
-    wasi.preopened_dir(
-        &data_root,
-        "/data",
-        DirPerms::READ | DirPerms::MUTATE,
-        FilePerms::READ | FilePerms::WRITE,
-    )
-    .map_err(|error| {
-        LlaError::Plugin(format!(
-            "failed to preopen private plugin data {}: {error}",
-            data_root.display()
-        ))
-    })?;
+    wasi.preopened_dir(&data_root, "/data", FsPerms::ReadWrite)
+        .map_err(|error| {
+            LlaError::Plugin(format!(
+                "failed to preopen private plugin data {}: {error}",
+                data_root.display()
+            ))
+        })?;
     let filesystem = &manifest.permissions.filesystem;
     if !filesystem.is_empty() {
         let accepts_user_paths = filesystem
@@ -270,18 +271,10 @@ fn build_store(
         }
         for ((host_root, guest_root), access) in roots {
             let guest = guest_root.to_string_lossy().to_string();
-            let mut dir_perms = DirPerms::READ;
-            if access.directory_mutate {
-                dir_perms |= DirPerms::MUTATE;
-            }
-            let mut file_perms = FilePerms::empty();
-            if access.file_read {
-                file_perms |= FilePerms::READ;
-            }
-            if access.file_write {
-                file_perms |= FilePerms::WRITE;
-            }
-            wasi.preopened_dir(&host_root, &guest, dir_perms, file_perms)
+            let Some(perms) = access.permissions()? else {
+                continue;
+            };
+            wasi.preopened_dir(&host_root, &guest, perms)
                 .map_err(|error| {
                     LlaError::Plugin(format!(
                         "failed to preopen approved path {}: {error}",
@@ -354,6 +347,20 @@ impl PreopenAccess {
                 file_write: has("write:user-path") || has("write:selected-destination"),
                 tree: false,
             },
+        }
+    }
+
+    // WASI 48 offers only read-only or full read/write directory access.
+    // A metadata grant can use the host-provided entry without a mount.
+    // Never silently expand a narrower grant into full filesystem access.
+    fn permissions(self) -> LlaResult<Option<FsPerms>> {
+        match (self.file_read, self.file_write, self.directory_mutate) {
+            (true, true, true) => Ok(Some(FsPerms::ReadWrite)),
+            (true, false, false) => Ok(Some(FsPerms::ReadOnly)),
+            (false, false, false) => Ok(None),
+            _ => Err(LlaError::Plugin(
+                "WASI cannot mount a write-only or delete-only path without granting additional access [wasm-unsupported-grant]".into(),
+            )),
         }
     }
 
@@ -526,9 +533,41 @@ mod tests {
         let allowlist = DomainAllowlist {
             domains: ["api.example.com".to_string()].into_iter().collect(),
         };
-        assert!(allowlist.domains.contains("api.example.com"));
-        assert!(!allowlist.domains.contains("example.com"));
-        assert!(!allowlist.domains.contains("evil.api.example.com"));
+        assert!(allowlist.allows(&"https://api.example.com/".parse().unwrap()));
+        for denied in [
+            "/",
+            "https://example.com/",
+            "https://evil.api.example.com/",
+            "https://api.example.com.invalid/",
+        ] {
+            assert!(!allowlist.allows(&denied.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn wasi_mounts_never_widen_existing_grants() {
+        let access = |kind, scopes: &[&str]| {
+            PreopenAccess::for_request(
+                kind,
+                &scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .permissions()
+        };
+        use RequestPathKind::{Selection, UserPath};
+        assert_eq!(access(Selection, &["metadata:selection"]).unwrap(), None);
+        assert_eq!(access(Selection, &["metadata:tree"]).unwrap(), None);
+        assert_eq!(
+            access(Selection, &["read:tree"]).unwrap(),
+            Some(FsPerms::ReadOnly)
+        );
+        assert_eq!(
+            access(Selection, &["read:tree", "write:tree"]).unwrap(),
+            Some(FsPerms::ReadWrite)
+        );
+        assert!(access(Selection, &["delete:selection"]).is_err());
+        assert!(access(Selection, &["read:selection", "delete:selection"]).is_err());
+        assert!(access(UserPath, &["write:selected-destination"]).is_err());
+        assert!(access(UserPath, &["write:user-path"]).is_err());
     }
 
     #[test]

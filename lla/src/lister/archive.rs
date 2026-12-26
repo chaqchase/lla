@@ -113,7 +113,9 @@ pub fn read_zip(path: &Path) -> Result<Vec<DecoratedEntry>> {
             }
         };
 
-        let raw_name = file.name().to_string();
+        let raw_name = file
+            .name()
+            .map_err(|err| LlaError::Other(format!("Invalid zip entry {i}: {err}")))?;
         let name = normalize_internal_path(raw_name);
         if name.is_empty() {
             continue;

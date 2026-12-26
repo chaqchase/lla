@@ -2,6 +2,7 @@ use arboard::Clipboard;
 use colored::Colorize;
 use dialoguer::{Input, MultiSelect, Select};
 use lla_plugin_sdk::{interface::proto, response, ActionArguments, Plugin};
+use lla_plugin_utils::http::LazyClient;
 use lla_plugin_utils::{
     config::PluginConfig,
     ui::components::{BoxComponent, BoxStyle, HelpFormatter, LlaDialoguerTheme},
@@ -68,17 +69,19 @@ impl PluginConfig for GoogleSearchConfig {}
 
 pub struct GoogleSearchPlugin {
     base: BasePlugin<GoogleSearchConfig>,
-    http: Client,
+    http: LazyClient<Client>,
     suggestion_cache: std::cell::RefCell<lla_plugin_utils::PersistentCache<Vec<String>>>,
 }
 
 impl GoogleSearchPlugin {
     pub fn new() -> Self {
         let plugin_name = env!("CARGO_PKG_NAME");
-        let client = Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = LazyClient::new(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .map_err(|error| format!("Cannot initialize HTTP client: {error}"))
+        });
         let plugin = Self {
             base: BasePlugin::with_name(plugin_name),
             http: client,
@@ -112,7 +115,9 @@ impl GoogleSearchPlugin {
             0,
             SearchHistoryEntry {
                 query: query.to_string(),
-                timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                timestamp: jiff::ZonedDateTime::now()
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
             },
         );
 
@@ -168,6 +173,7 @@ impl GoogleSearchPlugin {
 
         let response = self
             .http
+            .get()?
             .get(&url)
             .send()
             .map_err(|e| format!("Failed to fetch suggestions: {}", e))?;

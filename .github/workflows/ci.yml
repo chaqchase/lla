@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Run the audit and test matrix against the release commit
+        required: true
+        type: string
   push:
     branches: ["main"]
     paths:
@@ -12,7 +18,13 @@ on:
       - "**/*.ps1"
       - "plugins/*/plugin.toml"
       - "scripts/**"
+      - ".github/scripts/**"
+      - ".gitattributes"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/rebuild-release-plugins.yml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/prepare-release.yml"
+      - "**/*.wit"
       - "deny.toml"
       - "nfpm.yaml"
       - "rust-toolchain.toml"
@@ -27,7 +39,13 @@ on:
       - "**/*.ps1"
       - "plugins/*/plugin.toml"
       - "scripts/**"
+      - ".github/scripts/**"
+      - ".gitattributes"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/rebuild-release-plugins.yml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/prepare-release.yml"
+      - "**/*.wit"
       - "deny.toml"
       - "nfpm.yaml"
       - "rust-toolchain.toml"
@@ -44,19 +62,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
 
       - name: Check bans and sources
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          arguments: --locked
           command: check bans sources
 
-      # The lockfile still carries known advisories (wasmtime 47, zip 1,
-      # rustls 0.21 via reqwest 0.11, users, ...). Report them on every run and
-      # flip this to blocking once the dependency upgrades land.
       - name: Check advisories
-        continue-on-error: true
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          arguments: --locked
           command: check advisories
 
   test:
@@ -69,6 +87,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -84,15 +104,33 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        shell: bash
         run: |
-          cargo clippy -p lla --all-targets -- -D warnings
-          cargo clippy -p lla --no-default-features --all-targets -- -D warnings
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p lla --all-targets -- -D warnings
+          cargo clippy --locked -p lla --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Run tests
+        shell: bash
         run: |
-          cargo test --workspace
-          cargo test -p lla --features wasm-plugins
+          cargo test --locked --workspace --all-targets
+          cargo test --locked --workspace --doc
+          cargo test --locked -p lla --features wasm-plugins
+
+      - name: Check generated help, completions and catalog
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/generate_plugins.sh
+          git diff --exit-code -- docs/plugins/catalog.md lla/src/plugin/catalog.json
+          python3 scripts/generate_cli_reference.py target/debug/lla --check
+
+      - name: Verify publication channels and plugin archives with offline fixtures
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/test_release_channels.sh
+          python3 scripts/test_plugin_archives.py
 
       - name: Test Unix installer
         if: runner.os != 'Windows'
@@ -100,6 +138,7 @@ jobs:
         run: ./scripts/test_install_sh.sh
 
       - name: Compile SDK fixtures
+        shell: bash
         run: |
           cargo check --manifest-path sdk/tests/fixtures/minimal_native/Cargo.toml
           cargo check --manifest-path sdk/tests/fixtures/custom_batch/Cargo.toml
@@ -107,6 +146,7 @@ jobs:
           cargo build --manifest-path sdk/tests/fixtures/wasm_component/Cargo.toml --target wasm32-wasip2
 
   netbsd:
+    if: ${{ !inputs.source_sha }}
     name: NetBSD Default Build
     runs-on: ubuntu-latest
     steps:
@@ -123,20 +163,16 @@ jobs:
       - name: Install Rust
         shell: netbsd-sh {0}
         run: |
+          set -eu
           pkg_add curl
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
 
       - name: Build default release without Wasmtime
         shell: netbsd-sh {0}
         run: |
+          set -eu
           . "$HOME/.cargo/env"
-          cargo build --release -p lla
-          if cargo tree -p lla -i wasmtime >/dev/null 2>&1; then
-            echo "Default NetBSD dependency graph unexpectedly includes Wasmtime" 1>&2
-            exit 1
-          fi
-          ./target/release/lla --help >/dev/null
-          cp target/release/lla lla-netbsd-amd64
+          sh .github/scripts/build_netbsd.sh
 
       - name: Upload NetBSD binary
         uses: actions/upload-artifact@v4
@@ -145,6 +181,7 @@ jobs:
           path: lla-netbsd-amd64
 
   build:
+    if: ${{ !inputs.source_sha }}
     name: Build
     runs-on: ${{ matrix.os }}
     strategy:
@@ -155,17 +192,17 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact_name: lla-linux-amd64
             libc: gnu
-            pkg_formats: "deb,rpm,apk,pacman"
+            pkg_formats: "deb,rpm,pacman"
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             artifact_name: lla-linux-arm64
             libc: gnu
-            pkg_formats: "deb,rpm,apk,pacman"
+            pkg_formats: "deb,rpm,pacman"
           - os: ubuntu-latest
             target: i686-unknown-linux-gnu
             artifact_name: lla-linux-i686
             libc: gnu
-            pkg_formats: "deb,rpm,apk,pacman"
+            pkg_formats: "deb,rpm,pacman"
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             artifact_name: lla-linux-amd64-musl
@@ -174,6 +211,11 @@ jobs:
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             artifact_name: lla-linux-arm64-musl
+            libc: musl
+            pkg_formats: "apk"
+          - os: ubuntu-latest
+            target: i686-unknown-linux-musl
+            artifact_name: lla-linux-i686-musl
             libc: musl
             pkg_formats: "apk"
 
@@ -229,11 +271,11 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         run: |
           if [[ "${{ matrix.libc }}" == "musl" ]]; then
-            cargo zigbuild --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
+            cargo zigbuild --locked --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
           elif [[ "${{ runner.os }}" == "Linux" ]]; then
-            cargo zigbuild --release --target "${{ matrix.target }}.${GLIBC_BASELINE}" -p lla --features wasm-plugins
+            cargo zigbuild --locked --release --target "${{ matrix.target }}.${GLIBC_BASELINE}" -p lla --features wasm-plugins
           else
-            cargo build --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
+            cargo build --locked --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
           fi
 
       - name: Build release (Windows)
@@ -242,7 +284,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
+        run: cargo build --locked --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
 
       - name: Verify glibc baseline
         if: matrix.libc == 'gnu'
@@ -254,7 +296,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           ./scripts/build_plugins.sh --target "${{ matrix.target }}" --glibc-version "$GLIBC_BASELINE"
-          ./scripts/verify_plugins_v3.sh dist/plugins-linux-amd64
+          ./scripts/verify_plugins_v3.sh dist/plugins-linux-amd64 "target/${{ matrix.target }}/release/lla"
 
       - name: Verify static musl linkage
         if: matrix.libc == 'musl'
@@ -275,84 +317,60 @@ jobs:
         run: |
           cp target/${{ matrix.target }}/release/lla ${{ matrix.artifact_name }}
 
-      - name: Prepare and smoke-test binary (Windows)
+      - name: Prepare and verify Windows binary artifact
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $binary = "target/${{ matrix.target }}/release/lla.exe"
-          Copy-Item $binary "${{ matrix.artifact_name }}"
-          & $binary --help | Out-Null
-          & $binary --version | Out-Null
-          $license = (& $binary --license) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to print the embedded license' }
-          if ($license -ne ((Get-Content -LiteralPath LICENSE) -join "`n")) {
-            throw 'Embedded license does not match LICENSE'
-          }
-          foreach ($shell in @('bash', 'fish', 'zsh', 'powershell', 'elvish')) {
-            $completion = (& $binary completion $shell) -join "`n"
-            if ($LASTEXITCODE -ne 0 -or $completion -notmatch 'lla') {
-              throw "Failed to generate $shell completions"
-            }
-          }
-          $fixture = Join-Path $env:RUNNER_TEMP "lla-windows-smoke"
-          New-Item -ItemType Directory -Force $fixture | Out-Null
-          $fixtureFile = Join-Path $fixture "fixture.txt"
-          [System.IO.File]::WriteAllBytes($fixtureFile, [byte[]](97, 98, 99))
-          if (-not (Test-Path -LiteralPath $fixtureFile -PathType Leaf)) {
-            throw "Windows smoke fixture was not created: $fixtureFile"
-          }
-          if ((Get-Item -LiteralPath $fixtureFile).Length -ne 3) {
-            throw "Windows smoke fixture has an unexpected size"
-          }
-          $rawJson = (& $binary --json $fixture) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "Windows JSON smoke test failed: $rawJson" }
-          $json = $rawJson | ConvertFrom-Json
-          if (@($json).Count -ne 1) { throw "Windows JSON smoke test returned an unexpected entry count: $rawJson" }
-          $entry = @($json)[0]
-          foreach ($field in @('owner_user', 'owner_group', 'inode', 'hard_links', 'allocated_size_bytes', 'security_context', 'mount_point', 'mount_source', 'filesystem')) {
-            if ($null -ne $entry.$field) { throw "Windows JSON field '$field' must be null" }
-          }
-          $imports = (& llvm-readobj --coff-imports $binary) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect Windows PE imports' }
-          if ($imports -match '(?i)(VCRUNTIME|MSVCP)[0-9_]*\.dll') {
-            throw "Windows binary imports the redistributable MSVC runtime"
-          }
+          Copy-Item "target/${{ matrix.target }}/release/lla.exe" "${{ matrix.artifact_name }}"
+          ./.github/scripts/smoke_test_windows.ps1 -Target "${{ matrix.target }}" -Binary "${{ matrix.artifact_name }}"
+
+      - name: Test PowerShell installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test_install_ps1.ps1 -Binary "${{ matrix.artifact_name }}" -ExpectedAsset "${{ matrix.artifact_name }}"
+
+      - name: Test installer with Windows PowerShell 5.1
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: powershell
+        run: ./scripts/test_install_ps1.ps1 -Binary "${{ matrix.artifact_name }}" -ExpectedAsset "${{ matrix.artifact_name }}"
 
       - name: Build and verify Windows plugin archive
         if: runner.os == 'Windows'
         shell: bash
         run: |
           ./scripts/build_plugins.sh --target "${{ matrix.target }}"
-          ./scripts/verify_plugins_v3.sh "dist/plugins-windows-${{ matrix.target == 'x86_64-pc-windows-msvc' && 'amd64' || 'arm64' }}"
+          ./scripts/verify_plugins_v3.sh "dist/plugins-windows-${{ matrix.target == 'x86_64-pc-windows-msvc' && 'amd64' || 'arm64' }}" "./${{ matrix.artifact_name }}"
 
-      - name: Verify Windows plugin PE imports
+      - name: Verify Windows plugin architectures and imports
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $pluginDirectory = "dist/plugins-windows-${{ matrix.target == 'x86_64-pc-windows-msvc' && 'amd64' || 'arm64' }}"
-          Get-ChildItem $pluginDirectory -Recurse -Filter *.dll | ForEach-Object {
-            $imports = (& llvm-readobj --coff-imports $_.FullName) -join "`n"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to inspect PE imports for '$($_.FullName)'" }
-            if ($imports -match '(?i)(VCRUNTIME|MSVCP)[0-9_]*\.dll') {
-              throw "Plugin '$($_.Name)' imports the redistributable MSVC runtime"
-            }
-          }
-
-      - name: Test PowerShell installer helpers
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/test_install_ps1.ps1 -Binary "target/${{ matrix.target }}/release/lla.exe"
-
-      - name: Test installer with Windows PowerShell 5.1
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        shell: powershell
-        run: ./scripts/test_install_ps1.ps1 -Binary "target/${{ matrix.target }}/release/lla.exe"
+        run: ./.github/scripts/smoke_test_windows.ps1 -Target "${{ matrix.target }}" -Plugins "dist/plugins-windows-${{ matrix.target == 'x86_64-pc-windows-msvc' && 'amd64' || 'arm64' }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_name }}
+
+  linux_packages:
+    name: Linux Packages
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: core_binaries
+          pattern: lla-linux-*
+          merge-multiple: true
+
+      - uses: docker/setup-qemu-action@v3
+
+      - name: Build and test Linux packages
+        run: |
+          command -v envsubst || sudo apt-get install -y gettext-base
+          .github/scripts/package_linux.sh
 
   musl_smoke:
     name: Musl Smoke (${{ matrix.arch }})
@@ -368,6 +386,9 @@ jobs:
           - arch: arm64
             platform: linux/arm64
             artifact_name: lla-linux-arm64-musl
+          - arch: i686
+            platform: linux/386
+            artifact_name: lla-linux-i686-musl
     steps:
       - uses: actions/checkout@v4
 

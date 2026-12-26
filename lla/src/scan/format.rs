@@ -83,6 +83,19 @@ pub fn percent(part: u64, whole: u64) -> String {
     }
 }
 
+/// Render controls and direction overrides literally in terminal paths.
+pub fn visible(path: &Path) -> String {
+    let mut value = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if ch.is_control() || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
+            value.extend(ch.escape_default());
+        } else {
+            value.push(ch);
+        }
+    }
+    value
+}
+
 /// Shows paths under the home folder as `~/...`.
 pub fn tilde(path: &Path, home: Option<&Path>) -> String {
     if let Some(home) = home {
@@ -91,10 +104,10 @@ pub fn tilde(path: &Path, home: Option<&Path>) -> String {
         }
         if let Ok(rest) = path.strip_prefix(home) {
             let sep = std::path::MAIN_SEPARATOR;
-            return format!("~{sep}{}", rest.display());
+            return format!("~{sep}{}", visible(rest));
         }
     }
-    path.display().to_string()
+    visible(path)
 }
 
 pub fn width(text: &str) -> usize {
@@ -168,6 +181,12 @@ mod tests {
         assert_eq!(age(now, now - 90 * DAY), "3mo");
         assert_eq!(age(now, now - 800 * DAY), "2y");
         assert_eq!(long_age(now, now - 21 * DAY), "3 weeks ago");
+    }
+
+    #[test]
+    fn paths_escape_line_breaks_controls_and_direction_overrides() {
+        let rendered = visible(Path::new("draft\n\x1b[31m\u{202e}é"));
+        assert_eq!(rendered, r"draft\n\u{1b}[31m\u{202e}é");
     }
 
     #[test]

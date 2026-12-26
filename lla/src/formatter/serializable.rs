@@ -2,9 +2,9 @@ use lla_plugin_interface::proto::DecoratedEntry;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use chrono::{SecondsFormat, TimeZone, Utc};
+use jiff::Timestamp;
 #[cfg(unix)]
 use once_cell::sync::Lazy;
 #[cfg(unix)]
@@ -49,13 +49,17 @@ fn fmt_ts_opt(secs: u64) -> Option<String> {
     if secs == 0 {
         return None;
     }
-    let dt = Utc.timestamp_opt(secs as i64, 0).single();
-    dt.map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())
+        .map(|dt| dt.to_string())
 }
 
 fn fmt_ts_required(secs: u64) -> String {
-    let dt = Utc.timestamp_opt(secs as i64, 0).single();
-    dt.map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true))
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())
+        .map(|dt| dt.to_string())
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
 
@@ -230,65 +234,4 @@ pub fn to_serializable(entry: &DecoratedEntry, git_status: Option<String>) -> Se
         git_status,
         plugin,
     }
-}
-
-pub fn find_git_root(start: &Path) -> Option<PathBuf> {
-    let mut dir = start;
-    loop {
-        if dir.join(".git").exists() {
-            return Some(dir.to_path_buf());
-        }
-        dir = dir.parent()?;
-    }
-}
-
-pub fn get_git_status_map(workspace_root: &Path) -> HashMap<String, String> {
-    use std::process::Command;
-    let mut status_map = HashMap::new();
-
-    if let Ok(output) = Command::new("git")
-        .args(["status", "--porcelain=v2", "--untracked-files=all"])
-        .current_dir(workspace_root)
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.is_empty() {
-                continue;
-            }
-
-            match parts[0] {
-                "1" | "2" if parts.len() >= 9 => {
-                    let xy = parts[1];
-                    let path = parts[8];
-                    status_map.insert(path.to_string(), xy.to_string());
-                }
-                "?" if parts.len() >= 2 => {
-                    status_map.insert(parts[1].to_string(), "??".to_string());
-                }
-                "!" if parts.len() >= 2 => {
-                    status_map.insert(parts[1].to_string(), "!!".to_string());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if let Ok(output) = std::process::Command::new("git")
-        .args(["ls-files"])
-        .current_dir(workspace_root)
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            status_map
-                .entry(line.to_string())
-                .or_insert_with(|| ".".to_string());
-        }
-    }
-
-    status_map
 }

@@ -7,6 +7,10 @@ plugin authors, contributors, and maintainers to focused documentation.
 
 | Goal | Guide |
 | --- | --- |
+| Move from 0.9.3 | [Migration checklist](migration-0.9.4.md) |
+| Review changes, watch a directory or save a snapshot | [Workflows](workflows.md) |
+| Inspect dependencies and diagnose setup | [Project and doctor](project-and-doctor.md) |
+| Read built-in help and plugin fields | [Generated reference](generated-reference.md) |
 | Install lla, initialize it, or upgrade | [Installation and first run](getting-started.md) |
 | Choose a listing format | [Views and display](views.md) |
 | Sort entries or narrow a listing | [Filtering and search](filtering-and-search.md) |

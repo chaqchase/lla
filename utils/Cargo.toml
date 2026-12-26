@@ -17,7 +17,7 @@ serde_json = { workspace = true }
 colored = { workspace = true }
 toml = { workspace = true }
 dirs = { workspace = true }
-chrono = { workspace = true }
+jiff.workspace = true
 indicatif = { workspace = true }
 console = "0.15.8"
 dialoguer = "0.11.0"
@@ -26,6 +26,7 @@ lazy_static = { version = "1.4", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 users = { workspace = true }
+libc = "0.2"
 
 [features]
 default = ["config", "ui", "format", "syntax", "interactive"]

@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 pub trait OrganizationStrategy {
     fn organize(&self, dir: &Path, dry_run: bool) -> Result<Vec<(PathBuf, PathBuf)>, String>;
-    fn execute_moves(&self, moves: Vec<(PathBuf, PathBuf)>) -> Result<(), String>;
 }
 
 pub use date::DateStrategy;

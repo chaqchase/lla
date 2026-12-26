@@ -57,7 +57,15 @@ filterable = true
 ```
 
 Field types are `string`, `integer`, `float`, `boolean`, `path`, `bytes`, and
-`timestamp`. Field names must be unique.
+`timestamp`. Field names must be unique within a manifest. Both operation
+flags default to `false`. Set `filterable` to permit `--where 'score >= 10'`
+and `sortable` to permit `--sort score`. Use `my_plugin.score` in either
+position if several enabled providers declare the same name.
+
+Emit the same typed value for a path in every view. The host can request
+the provider's first supported format when evaluating a query in a different
+layout. Omit a field or return null for an unknown value. Missing values
+sort last and never satisfy a condition.
 
 ## Actions and arguments
 
@@ -133,3 +141,8 @@ while WebAssembly permissions are enforced by the host.
 Release packages contain `checksums.toml` covering `plugin.toml` and the runtime
 entrypoint. Prebuilt installation and `plugin doctor` reject missing coverage,
 changed files, manifest mismatches, and incompatible API ranges.
+
+WASM components receive metadata-only selections through the entry message.
+The host can mount directories read-only or read/write. It rejects a write-only
+or delete-only request with `wasm-unsupported-grant` when satisfying that
+request would require granting additional access. Existing grants stay unchanged.

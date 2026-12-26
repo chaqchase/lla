@@ -1,408 +1,282 @@
-use crate::commands::args::{Args, OutputMode, SearchPipelineSpec};
-use crate::config::Config;
-use crate::error::{LlaError, Result};
-use crate::plugin::PluginManager;
-use crate::theme::is_no_color;
-use crate::utils::color::colorize_file_name;
-use colored::*;
-use ignore::WalkBuilder;
+use super::{
+    args::{Args, OutputMode},
+    changes::RepositoryCache,
+    file_utils,
+    selection::Selection,
+};
+use crate::{
+    config::Config,
+    error::{LlaError, Result},
+    plugin::PluginManager,
+};
 use lla_plugin_utils::syntax::CodeHighlighter;
-use serde::Deserialize;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    io::{self, BufRead, BufReader, IsTerminal, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{atomic::AtomicBool, Arc},
+};
 use unicode_width::UnicodeWidthChar;
 
-fn build_exclude_args(config: &Config, root: &Path) -> Vec<String> {
-    let mut args = Vec::new();
-    for ex in &config.exclude_paths {
-        // Convert absolute excludes to relative to root if possible; ripgrep --glob works with patterns
-        // We prefer --glob '!path/**' to ensure prefix exclusion.
-        let pattern = if let Ok(rel) = ex.strip_prefix(root) {
-            format!("!{}/**", rel.to_string_lossy())
-        } else {
-            // If not under root, use absolute-like pattern which ripgrep will still try to match
-            format!("!{}/**", ex.to_string_lossy())
+struct Search {
+    csv: csv::Writer<io::Stdout>,
+    matched: BTreeSet<PathBuf>,
+    batch: Vec<PathBuf>,
+    bytes: usize,
+    ran: bool,
+}
+
+impl Search {
+    fn event(&mut self, line: &str, a: &Args) -> Result<()> {
+        if matches!(a.output_mode, OutputMode::Json { .. } | OutputMode::Ndjson) {
+            writeln!(io::stdout().lock(), "{line}")?;
+            return Ok(());
+        }
+        let event: Value = serde_json::from_str(line)?;
+        let d = &event["data"];
+        let kind = event["type"].as_str().unwrap_or("");
+        if !matches!(kind, "match" | "context" | "begin") {
+            return Ok(());
+        }
+        let Some(file) = d["path"]["text"].as_str() else {
+            return Err(LlaError::Other(
+                "Unrepresentable path. Use --ndjson to retain encoded paths".into(),
+            ));
         };
-        args.push("--glob".to_string());
-        args.push(pattern);
-    }
-    args
-}
-
-fn build_name_filter_args(args_cfg: &Args) -> Vec<String> {
-    // Reuse existing name/path filter string as ripgrep file filtering via --glob when possible.
-    // We only map simple extension (.ext) and glob: patterns to ripgrep globs.
-    let mut args = Vec::new();
-    if let Some(filter_str) = &args_cfg.filter {
-        if let Some(g) = filter_str.strip_prefix("glob:") {
-            args.push("--glob".to_string());
-            args.push(g.to_string());
-        } else if let Some(ext) = filter_str.strip_prefix('.') {
-            args.push("--glob".to_string());
-            args.push(format!("**/*.{}", ext));
-        }
-    }
-    args
-}
-
-pub fn run_search(args: &Args, config: &Config, plugin_manager: &mut PluginManager) -> Result<()> {
-    // Record visit of the search root for jump history
-    crate::commands::jump::record_visit(&args.directory, config);
-    let pattern = match &args.search {
-        Some(p) => p,
-        None => return Err(LlaError::Other("--search requires a pattern".into())),
-    };
-
-    // Validate directory and honor dotfile filtering using the ignore crate (same semantics as listing)
-    let root = Path::new(&args.directory);
-    if !root.exists() {
-        return Err(LlaError::Other(format!(
-            "Path not found: {}",
-            root.display()
-        )));
-    }
-
-    // Build ripgrep command
-    let mut cmd = Command::new("rg");
-    cmd.current_dir(root);
-    cmd.arg("--line-number");
-    cmd.arg("--column");
-    cmd.arg("--color");
-    cmd.arg("never");
-    cmd.arg("--context");
-    cmd.arg(args.search_context.to_string());
-
-    // Use fixed-string mode by default for literal matching (safer for user input)
-    // Users can override with regex: prefix if they want regex behavior
-    let (search_pattern, use_fixed_string) = if let Some(pattern) = pattern.strip_prefix("regex:") {
-        (pattern, false)
-    } else {
-        (pattern.as_str(), true)
-    };
-
-    if use_fixed_string {
-        cmd.arg("--fixed-strings");
-    }
-
-    // Case sensitivity
-    if !args.case_sensitive {
-        cmd.arg("-i");
-    }
-
-    // Dotfiles handling
-    if args.no_dotfiles && !args.almost_all && !args.dotfiles_only {
-        cmd.arg("--hidden"); // allow ripgrep to see hidden
-                             // but exclude dotfiles with glob
-        cmd.arg("--glob");
-        cmd.arg("!**/.*");
-    } else {
-        cmd.arg("--hidden");
-    }
-
-    // File type inclusions/exclusions based on flags
-    if args.dirs_only {
-        // ripgrep searches files; if dirs_only, nothing to search
-        println!("No results (dirs-only with content search)");
-        return Ok(());
-    }
-    if args.no_files {
-        println!("No results (--no-files with content search)");
-        return Ok(());
-    }
-
-    // Respect exclude_paths
-    for g in build_exclude_args(config, root) {
-        cmd.arg(g);
-    }
-
-    // Map simple name filters to ripgrep globs
-    for g in build_name_filter_args(args) {
-        cmd.arg(g);
-    }
-
-    // Always request ripgrep JSON; we'll pretty-print in human mode
-    let _machine_output = matches!(
-        args.output_mode,
-        OutputMode::Json { .. } | OutputMode::Ndjson | OutputMode::Csv
-    );
-    cmd.arg("--json");
-
-    cmd.arg(search_pattern);
-
-    // Scope search paths: walk honoring .gitignore and config.filter.no_dotfiles with ignore crate
-    // Collect eligible paths to pass to ripgrep to avoid traversing excluded prefixes
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut walker = WalkBuilder::new(root);
-    walker.hidden(!args.almost_all && (args.no_dotfiles || config.filter.no_dotfiles));
-    walker.git_ignore(true).git_exclude(true).parents(true);
-    let walker = walker.build();
-    for d in walker.flatten() {
-        let p = d.path();
-        // Skip directories under excluded prefixes
-        if !config.exclude_paths.is_empty() {
-            let abs = p;
-            if config.exclude_paths.iter().any(|ex| abs.starts_with(ex)) {
-                continue;
+        if kind == "begin" {
+            if a.output_mode == OutputMode::Human {
+                println!("\nFile: {file}")
             }
+            return Ok(());
         }
-        if p.is_file() && (args.files_only || (!args.no_files)) {
-            paths.push(p.to_path_buf());
+        let n = d["line_number"].as_u64().unwrap_or(1);
+        let raw = d["lines"]["text"]
+            .as_str()
+            .unwrap_or("[non-UTF8 line]")
+            .trim_end_matches(['\r', '\n']);
+        if kind == "match" && !a.search_pipelines.is_empty() {
+            self.matched.insert(file.into());
         }
-    }
-
-    if paths.is_empty() {
-        // Still run rg on root to allow it to handle includes if any
-        cmd.arg(".");
-    } else {
-        for p in paths {
-            cmd.arg(p);
+        if a.output_mode == OutputMode::Csv {
+            if kind == "match" {
+                self.csv.serialize((
+                    file,
+                    n,
+                    d["submatches"][0]["start"].as_u64().unwrap_or(0) + 1,
+                    kind,
+                    raw,
+                ))?
+            }
+            return Ok(());
         }
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| LlaError::Other(format!("Failed to run ripgrep: {}", e)))?;
-
-    if !output.status.success() && output.stdout.is_empty() {
-        // Show stderr if rg failed without output (e.g., binary not found)
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(LlaError::Other(format!("ripgrep error: {}", err.trim())));
-    }
-
-    let stdout_data = output.stdout;
-    let matches = collect_matches(&stdout_data);
-
-    match args.output_mode {
-        OutputMode::Human => render_pretty(&matches, args),
-        OutputMode::Json { .. } | OutputMode::Ndjson => {
-            let s = String::from_utf8_lossy(&stdout_data);
-            print!("{}", s);
-            Ok(())
-        }
-        OutputMode::Csv => render_csv(&matches),
-    }?;
-
-    if !args.search_pipelines.is_empty() {
-        run_search_pipelines(&matches, plugin_manager, &args.search_pipelines)?;
-    }
-
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum RipgrepEvent {
-    Match {
-        data: RgMatch,
-    },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-struct RgMatch {
-    path: RgText,
-    lines: RgLines,
-    line_number: usize,
-    submatches: Vec<RgSubMatch>,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-struct RgText {
-    text: String,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-struct RgLines {
-    text: String,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-struct RgSubMatch {
-    #[serde(rename = "match")]
-    _m: RgText,
-    start: usize,
-    end: usize,
-}
-
-fn render_pretty(matches: &[RgMatch], args: &Args) -> Result<()> {
-    use std::collections::BTreeMap;
-    let mut matches_by_file: BTreeMap<String, Vec<RgMatch>> = BTreeMap::new();
-
-    for data in matches.iter().cloned() {
-        matches_by_file
-            .entry(data.path.text.clone())
-            .or_default()
-            .push(data);
-    }
-
-    const TABSTOP: usize = 4;
-
-    for (file, list) in matches_by_file.iter_mut() {
-        list.sort_by_key(|m| m.line_number);
-        let path = std::path::Path::new(file);
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let full_path = path.display();
-
-        if is_no_color() {
-            println!("\nFile: {} [{}]", file_name, full_path);
+        let color = a.color_override.unwrap_or_else(|| {
+            io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+        });
+        let text = expand_tabs(raw, 4);
+        if color {
+            let language = Path::new(file)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("txt");
+            let highlighted = CodeHighlighter::highlight(&format!("{text}\n"), language);
+            println!("{n:4} │ {}", highlighted.trim_end_matches('\n'));
         } else {
+            println!("{n:4} │ {text}")
+        }
+        if let Some(matches) = d["submatches"].as_array().filter(|s| !s.is_empty()) {
+            let mut marks = vec![' '; display_col_at(raw, raw.len(), 4) + 1];
+            for m in matches {
+                let col = |k: &str| display_col_at(raw, m[k].as_u64().unwrap_or(0) as usize, 4);
+                let start = col("start");
+                let end = col("end").max(start + 1);
+                marks[start..end].fill('^');
+            }
             println!(
-                "\n{} {} {}",
-                "File:".bright_black().bold(),
-                colorize_file_name(path).bold(),
-                format!("[{}]", full_path).bright_black()
+                "     │ {}",
+                marks.into_iter().collect::<String>().trim_end()
             );
         }
-
-        for m in list.iter() {
-            // Compute snippet region centered around the match line
-            let start_line = m.line_number.saturating_sub(args.search_context);
-            let total_lines = args.search_context * 2 + 1;
-            let snippet = read_snippet(path, start_line, total_lines)?;
-            if snippet.is_empty() {
-                continue;
+        Ok(())
+    }
+    fn flush(&mut self, a: &Args) -> Result<()> {
+        if self.batch.is_empty() && self.ran {
+            return Ok(());
+        }
+        let mut cmd = Command::new("rg");
+        cmd.args([
+            "--threads",
+            if matches!(a.sort_by.as_str(), "name" | "date" | "size") {
+                "0"
+            } else {
+                "1"
+            },
+            "--no-config",
+            "--json",
+            "--color",
+            "never",
+            "--context",
+        ])
+        .arg(a.search_context.to_string());
+        let pattern = a.search.as_deref().unwrap_or_default();
+        if !a.case_sensitive {
+            cmd.arg("-i");
+        }
+        if !pattern.starts_with("regex:") {
+            cmd.arg("--fixed-strings");
+        }
+        cmd.arg("-e")
+            .arg(pattern.strip_prefix("regex:").unwrap_or(pattern))
+            .arg("--");
+        // An empty stdin validates the regex and emits a zero-match summary without rescanning the root.
+        if self.batch.is_empty() {
+            cmd.arg("-");
+        } else {
+            cmd.args(&self.batch);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                LlaError::Other(format!(
+                    "Cannot start ripgrep (rg). Check PATH with lla doctor. {e}"
+                ))
+            })?;
+        let result = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .try_for_each(|line| self.event(&line?, a));
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        result?;
+        if !matches!(status.code(), Some(0 | 1)) {
+            return Err(LlaError::Other(format!(
+                "ripgrep failed ({status}). Search results may be incomplete."
+            )));
+        }
+        self.ran = true;
+        self.batch.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+    fn add(&mut self, p: PathBuf, a: &Args) -> Result<()> {
+        let size = p.as_os_str().as_encoded_bytes().len() + 3;
+        // Leave room for the environment and pattern, and for quoting on Windows.
+        let budget = if cfg!(windows) { 24_000 } else { 48_000 };
+        if !self.batch.is_empty() && (self.batch.len() >= 1024 || self.bytes + size > budget) {
+            self.flush(a)?
+        }
+        self.bytes += size;
+        self.batch.push(p);
+        Ok(())
+    }
+}
+pub fn run_search(a: &mut Args, config: &Config, plugins: &mut PluginManager) -> Result<bool> {
+    let mut search = Search {
+        csv: csv::Writer::from_writer(io::stdout()),
+        matched: Default::default(),
+        batch: vec![],
+        bytes: 0,
+        ran: false,
+    };
+    if a.output_mode == OutputMode::Csv {
+        search
+            .csv
+            .write_record(["file", "line", "column", "kind", "text"])?
+    }
+    let incomplete = AtomicBool::new(false);
+    let by_field = !matches!(a.sort_by.as_str(), "name" | "date" | "size");
+    let querying = by_field || !a.where_filters.is_empty();
+    let mut pending = Vec::new();
+    let mut repos = RepositoryCache::default();
+    if querying {
+        plugins.query(&mut pending, a)?;
+    }
+    for root in std::mem::take(&mut a.directories) {
+        a.directory = root;
+        if !Path::new(&a.directory).exists() {
+            return Err(LlaError::Other(format!("Path not found: {}", a.directory)));
+        }
+        if a.output_mode == OutputMode::Human {
+            super::jump::record_visit(&a.directory, config)
+        }
+        let select = Arc::new(Selection::new(a, config)?);
+        let mut add = |p: PathBuf| -> Result<()> {
+            if !select.named(&p) {
+                return Ok(());
             }
-
-            // Expand tabs in snippet for consistent alignment with markers
-            let expanded: Vec<String> = snippet.iter().map(|s| expand_tabs(s, TABSTOP)).collect();
-
-            // Highlight and print each line with our own prefix so we can inject markers right after the target line
-            let language = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
-            for (idx, line) in expanded.iter().enumerate() {
-                let ln = start_line + idx;
-                let prefix = format!("{:4} │ ", ln);
-                let mut to_highlight = line.clone();
-                to_highlight.push('\n');
-                let highlighted = CodeHighlighter::highlight(&to_highlight, language);
-                print!("{}{}", prefix, highlighted);
-
-                if ln == m.line_number {
-                    // Underline match on this exact line using display columns
-                    let center_text = expand_tabs(&m.lines.text.replace('\n', ""), TABSTOP);
-                    if !center_text.is_empty() && !m.submatches.is_empty() {
-                        let width = display_col_at(&center_text, center_text.len(), TABSTOP);
-                        let mut markers = vec![' '; width.max(1)];
-                        for sm in &m.submatches {
-                            let s = display_col_at(&center_text, sm.start, TABSTOP);
-                            let e = display_col_at(&center_text, sm.end, TABSTOP);
-                            let end = e.min(markers.len());
-                            let start = s.min(end);
-                            for marker in markers.iter_mut().take(end).skip(start) {
-                                *marker = '^';
-                            }
-                        }
-                        let marker_line: String = markers.into_iter().collect();
-                        if is_no_color() {
-                            println!("{}{}", prefix, marker_line);
-                        } else {
-                            let colored: String = marker_line
-                                .chars()
-                                .map(|c| {
-                                    if c == '^' {
-                                        "^".bright_yellow().bold().to_string()
-                                    } else {
-                                        " ".to_string()
-                                    }
-                                })
-                                .collect();
-                            println!("{}{}", prefix, colored);
-                        }
-                    }
+            let link = match p.symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if a.changed && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("Warning: cannot inspect {}: {e}", p.display());
+                    return Ok(());
+                }
+            };
+            if (!link.is_file() && !link.is_symlink())
+                || (link.is_symlink()
+                    && !a.show_symlinks
+                    && !a.symlinks_only
+                    && !a.dereference_symlinks)
+                || (link.is_symlink() && !p.is_file())
+                || !select.matches_metadata(&p, &link, false)
+            {
+                return Ok(());
+            }
+            if !querying {
+                return search.add(p, a);
+            }
+            pending.push(file_utils::query_entry(&p)?);
+            if !by_field && pending.len() >= 256 {
+                plugins.query(&mut pending, a)?;
+                for e in pending.drain(..) {
+                    search.add(e.path.into(), a)?
                 }
             }
-            println!();
+            Ok(())
+        };
+        if a.changed {
+            for path in repos
+                .load(Path::new(&a.directory), a.since.as_deref())?
+                .files
+                .into_keys()
+            {
+                add(path)?
+            }
+        } else {
+            file_utils::walk(a, config, &select, a.explicit_depth, &incomplete, &mut add)?
         }
     }
-
-    Ok(())
-}
-
-fn render_csv(matches: &[RgMatch]) -> Result<()> {
-    println!("file,line,column,kind,text");
-    for data in matches {
-        let file = data.path.text.clone();
-        let line_no = data.line_number;
-        let col = data.submatches.first().map(|sm| sm.start + 1).unwrap_or(1);
-        let text = data.lines.text.replace('\n', "");
-        let text_escaped = text.replace('"', "\"\"");
-        println!(
-            "{} ,{} ,{} ,match ,\"{}\"",
-            file, line_no, col, text_escaped
-        );
-    }
-    Ok(())
-}
-
-fn collect_matches(stdout: &[u8]) -> Vec<RgMatch> {
-    let mut matches = Vec::new();
-    for line in String::from_utf8_lossy(stdout).lines() {
-        if let Ok(RipgrepEvent::Match { data }) = serde_json::from_str::<RipgrepEvent>(line) {
-            matches.push(data);
+    if !pending.is_empty() {
+        plugins.query(&mut pending, a)?;
+        for e in pending {
+            search.add(e.path.into(), a)?
         }
     }
-    matches
-}
-
-fn run_search_pipelines(
-    matches: &[RgMatch],
-    plugin_manager: &mut PluginManager,
-    pipelines: &[SearchPipelineSpec],
-) -> Result<()> {
-    if matches.is_empty() {
-        println!("No matches to feed into search pipelines.");
-        return Ok(());
+    search.flush(a)?;
+    search.csv.flush()?;
+    if incomplete.into_inner() {
+        return Ok(!a.strict && a.search_pipelines.is_empty());
     }
-
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    for m in matches {
-        let path = m.path.text.clone();
-        if seen.insert(path.clone()) {
-            files.push(path);
+    if !search.matched.is_empty() {
+        let files: BTreeSet<_> = search
+            .matched
+            .iter()
+            .map(std::path::absolute)
+            .collect::<io::Result<_>>()?;
+        for pipeline in &a.search_pipelines {
+            let mut vals = pipeline.args.clone();
+            vals.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
+            plugins.perform_plugin_action(&pipeline.plugin, &pipeline.action, &vals)?;
         }
     }
-
-    if files.is_empty() {
-        println!("No files to feed into search pipelines.");
-        return Ok(());
-    }
-
-    for pipeline in pipelines {
-        let mut args = pipeline.args.clone();
-        args.extend(files.clone());
-        println!(
-            "↪ Running {}:{} on {} matched files",
-            pipeline.plugin,
-            pipeline.action,
-            files.len()
-        );
-        plugin_manager.perform_plugin_action(&pipeline.plugin, &pipeline.action, &args)?;
-    }
-    Ok(())
+    Ok(true)
 }
-
-fn read_snippet(path: &std::path::Path, start_line: usize, lines: usize) -> Result<Vec<String>> {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader};
-    let file = File::open(path)
-        .map_err(|e| LlaError::Other(format!("Failed to read {}: {}", path.display(), e)))?;
-    let reader = BufReader::new(file);
-    let mut result = Vec::new();
-    for (idx, line) in reader.lines().enumerate() {
-        let ln = idx + 1;
-        if ln < start_line {
-            continue;
-        }
-        if ln >= start_line + lines {
-            break;
-        }
-        result.push(line.unwrap_or_default());
-    }
-    Ok(result)
-}
-
 fn expand_tabs(s: &str, tabstop: usize) -> String {
     let mut out = String::with_capacity(s.len());
     let mut col = 0usize;

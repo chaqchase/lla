@@ -15,7 +15,7 @@ prost = "0.12"
 bytes = "1.5"
 dialoguer = "0.11.0"
 console = "0.15.7"
-chrono = "0.4"
+jiff.workspace = true
 arboard = "3.3.0"
 url = "2.5"
 

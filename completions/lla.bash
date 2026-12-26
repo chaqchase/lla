@@ -30,14 +30,23 @@ _lla() {
             diff)
                 cmd+="__diff"
                 ;;
+            doctor)
+                cmd+="__doctor"
+                ;;
             export)
                 cmd+="__export"
+                ;;
+            fields)
+                cmd+="__fields"
                 ;;
             help)
                 cmd+="__help"
                 ;;
             import)
                 cmd+="__import"
+                ;;
+            info)
+                cmd+="__info"
                 ;;
             init)
                 cmd+="__init"
@@ -57,11 +66,17 @@ _lla() {
             migrate)
                 cmd+="__migrate"
                 ;;
+            permissions)
+                cmd+="__permissions"
+                ;;
             plugin)
                 cmd+="__plugin"
                 ;;
             preview)
                 cmd+="__preview"
+                ;;
+            project)
+                cmd+="__project"
                 ;;
             pull)
                 cmd+="__pull"
@@ -72,8 +87,14 @@ _lla() {
             run)
                 cmd+="__run"
                 ;;
+            save)
+                cmd+="__save"
+                ;;
             scan)
                 cmd+="__scan"
+                ;;
+            search)
+                cmd+="__search"
                 ;;
             shell-init)
                 cmd+="__shell__init"
@@ -83,6 +104,9 @@ _lla() {
                 ;;
             show-effective)
                 cmd+="__show__effective"
+                ;;
+            snapshot)
+                cmd+="__snapshot"
                 ;;
             theme)
                 cmd+="__theme"
@@ -103,12 +127,20 @@ _lla() {
 
     case "${cmd}" in
         lla)
-            opts="-h -V -d -l -t -T -g -S -G -F -s -r -f -c -R -X -a -A -i -H -@ -Z -M --help --version --license --json --ndjson --csv --pretty --search --search-context --depth --long --tree --table --grid --grid-ignore --sizemap --timeline --git --fuzzy --dirs --contents --icons --no-icons --hyperlink --color --no-color --sort --sort-reverse --sort-dirs-first --no-sort-dirs-first --sort-case-sensitive --no-sort-case-sensitive --sort-natural --no-sort-natural --filter --preset --size --modified --created --case-sensitive --ignore-case --refine --enable-plugin --search-pipe --disable-plugin --plugins-dir --recursive --include-dirs --dirs-only --files-only --symlinks-only --show-symlinks --no-dirs --no-files --no-symlinks --dereference --no-symlink-target --no-dotfiles --all --almost-all --dotfiles-only --respect-gitignore --no-gitignore --permission-format --hide-group --show-group --relative-dates --absolute-dates --date-format --inode --links --allocated-size --extended --context --mounts <directory>... diff jump scan install plugin list-plugins use init config update upgrade clean shortcut completion shell-init theme help"
+            opts="-h -V -d -l -t -T -g -S -G -F -s -r -f -c -R -X -a -A -i -H -@ -Z -M --help --version --license --changed --since --explore --watch --strict --print0 --where --builtin --json --ndjson --csv --pretty --search --search-context --depth --long --tree --table --grid --grid-ignore --sizemap --timeline --git --fuzzy --dirs --contents --icons --no-icons --hyperlink --color --no-color --sort --sort-reverse --sort-dirs-first --no-sort-dirs-first --sort-case-sensitive --no-sort-case-sensitive --sort-natural --no-sort-natural --filter --preset --size --modified --created --case-sensitive --ignore-case --refine --enable-plugin --search-pipe --disable-plugin --plugins-dir --recursive --include-dirs --dirs-only --files-only --symlinks-only --show-symlinks --no-dirs --no-files --no-symlinks --dereference --no-symlink-target --no-dotfiles --all --almost-all --dotfiles-only --respect-gitignore --no-gitignore --permission-format --hide-group --show-group --relative-dates --absolute-dates --date-format --inode --links --allocated-size --extended --context --mounts <directory>... diff jump scan snapshot project doctor install plugin list-plugins use init config update upgrade clean shortcut completion shell-init theme help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --since)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --where)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --search)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -134,11 +166,11 @@ _lla() {
                     return 0
                     ;;
                 --sort)
-                    COMPREPLY=($(compgen -W "name size date" -- "${cur}"))
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 -s)
-                    COMPREPLY=($(compgen -W "name size date" -- "${cur}"))
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --filter)
@@ -263,7 +295,7 @@ _lla() {
             return 0
             ;;
         lla__config__diff)
-            opts="-h --default --help"
+            opts="-h --exact --default --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -305,7 +337,7 @@ _lla() {
             return 0
             ;;
         lla__diff)
-            opts="-h --git --git-ref --help <left> <right>"
+            opts="-h --exact --git --git-ref --help <left> <right>"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -315,6 +347,20 @@ _lla() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__doctor)
+            opts="-h --json --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
                 *)
                     COMPREPLY=()
                     ;;
@@ -351,7 +397,7 @@ _lla() {
             return 0
             ;;
         lla__install)
-            opts="-h --prebuilt --git --dir --help"
+            opts="-h --all --prebuilt --git --dir --help <plugin>..."
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -373,7 +419,7 @@ _lla() {
             return 0
             ;;
         lla__jump)
-            opts="-h --add --remove --list --clear-history --setup --shell --help"
+            opts="-h --add --remove --list --clear-history --setup --shell --help <query>"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -413,7 +459,7 @@ _lla() {
             return 0
             ;;
         lla__plugin)
-            opts="-n -a -r -h --name --action --args --help <plugin_name> <plugin_action> <plugin_args>... run migrate help"
+            opts="-n -a -r -h --name --action --args --help <plugin_name> <plugin_action> <plugin_args>... search fields doctor remove info permissions run migrate help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -450,6 +496,34 @@ _lla() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        lla__plugin__doctor)
+            opts="-h --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__plugin__fields)
+            opts="-h --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         lla__plugin__help)
             opts="<SUBCOMMAND>..."
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -464,8 +538,50 @@ _lla() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        lla__plugin__info)
+            opts="-h --help <plugin>"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         lla__plugin__migrate)
             opts="-h --prebuilt --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__plugin__permissions)
+            opts="-h --help <plugin>"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__plugin__remove)
+            opts="-h --help <plugin>"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -496,14 +612,70 @@ _lla() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        lla__plugin__search)
+            opts="-h --help <term>"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__project)
+            opts="-h --json --help <path>"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         lla__scan)
-            opts="-h --report --json --top --no-duplicates --help <path>"
+            opts="-h --report --json --top --no-duplicates --quarantine --pin --protect --unprotect --pins --history --restore --save --compare --remember --retain --baselines --clear-baselines --help <path>"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
                 --top)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --pin)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --protect)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --unprotect)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --restore)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --save)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --compare)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --retain)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -648,6 +820,70 @@ _lla() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        lla__snapshot)
+            opts="-h --help save diff help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__snapshot__diff)
+            opts="-h --json --help <before> <after>"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__snapshot__help)
+            opts="<SUBCOMMAND>..."
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        lla__snapshot__save)
+            opts="-o -h --output --hash --json --help <root>"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --output)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         lla__theme)
             opts="-h --help pull install preview help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -733,12 +969,16 @@ _lla() {
             return 0
             ;;
         lla__upgrade)
-            opts="-v -h --version --path --help"
+            opts="-v -h --channel --version --path --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --channel)
+                    COMPREPLY=($(compgen -W "stable preview" -- "${cur}"))
+                    return 0
+                    ;;
                 --version)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

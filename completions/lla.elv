@@ -18,33 +18,41 @@ set edit:completion:arg-completer[lla] = {|@words|
     }
     var completions = [
         &'lla'= {
+            cand --since 'Compare changes against a Git reference'
+            cand --where 'Filter by a plugin field, e.g. ''change_risk_score >= 70'''
             cand --search 'Search file contents with ripgrep for the given pattern'
             cand --search-context 'Number of context lines to show before and after matches (default: 2)'
             cand -d 'Set the depth for tree listing (default from config)'
             cand --depth 'Set the depth for tree listing (default from config)'
             cand --hyperlink 'Emit OSC 8 file hyperlinks (always, auto, never)'
             cand --color 'Control ANSI colors. Use always for pipes and previews'
-            cand -s 'Sort files by name, size, or date'
-            cand --sort 'Sort files by name, size, or date'
+            cand -s 'Sort files by name, size, date or a sortable plugin field'
+            cand --sort 'Sort files by name, size, date or a sortable plugin field'
             cand -f 'Filter files by name or extension'
             cand --filter 'Filter files by name or extension'
             cand --preset 'Apply a named filter preset defined in your config'
             cand --size 'Filter by file size (e.g., ''>10M'', ''5K..2G'')'
             cand --modified 'Filter by modified time (e.g., ''<7d'', ''2023-01-01..2023-12-31'')'
             cand --created 'Filter by creation time using the same syntax as --modified'
-            cand --refine 'Refine a previous listing (or cache) without re-walking the filesystem using additional filters'
-            cand --enable-plugin 'Enable specific plugins'
+            cand --refine 'Apply an additional filter to this listing'
+            cand --enable-plugin 'Enable a plugin for this invocation (repeatable)'
             cand --search-pipe 'After --search finishes, run plugin action(s) on matching files (syntax: plugin:action[:arg...])'
-            cand --disable-plugin 'Disable specific plugins'
+            cand --disable-plugin 'Disable a plugin for this invocation (repeatable)'
             cand --plugins-dir 'Specify the plugins directory'
             cand --permission-format 'Format for displaying permissions (symbolic, octal, binary, verbose, compact)'
-            cand --date-format 'Format absolute dates in long format using chrono strftime syntax (e.g., ''%Y-%m-%d %H:%M'')'
+            cand --date-format 'Format absolute dates in long format using strftime syntax (e.g., ''%Y-%m-%d %H:%M'')'
             cand -h 'Print help information'
             cand --help 'Print help information'
             cand -V 'Print version information'
             cand --version 'Print version information'
             cand --license 'Print the MIT license'
-            cand --json 'Output a single JSON array'
+            cand --changed 'Select Git changes, including untracked files'
+            cand --explore 'Browse folders, preview and manage files interactively'
+            cand --watch 'Refresh listings on changes, or stream --ndjson events'
+            cand --strict 'Fail on incomplete traversal, including safety limits'
+            cand --print0 'Write selected paths separated by NUL'
+            cand --builtin 'Use a built-in command instead of a shortcut'
+            cand --json 'List as one JSON array. With --search, stream ripgrep events'
             cand --ndjson 'Output newline-delimited JSON (one object per line)'
             cand --csv 'Output CSV with header row'
             cand --pretty 'Pretty print JSON (only applies to --json)'
@@ -119,6 +127,9 @@ set edit:completion:arg-completer[lla] = {|@words|
             cand diff 'Compare two directories or a directory against a git reference'
             cand jump 'Jump to a bookmarked or recent directory'
             cand scan 'See what is filling your disk and clean it up'
+            cand snapshot 'Save or compare directory inventories outside Git'
+            cand project 'Summarize dependencies, toolchains, Git and storage'
+            cand doctor 'Inspect setup and dependencies without changing settings'
             cand install 'Install a plugin'
             cand plugin 'Run actions or inspect Plugin Platform v3 packages'
             cand list-plugins 'List all available plugins'
@@ -126,7 +137,7 @@ set edit:completion:arg-completer[lla] = {|@words|
             cand init 'Initialize the configuration file'
             cand config 'View or modify configuration'
             cand update 'Update installed plugins'
-            cand upgrade 'Upgrade the lla CLI to the latest (or specified) release'
+            cand upgrade 'Upgrade lla or switch between stable and preview releases'
             cand clean 'This command will clean up invalid plugins'
             cand shortcut 'Manage command shortcuts'
             cand completion 'Generate shell completion scripts'
@@ -136,6 +147,7 @@ set edit:completion:arg-completer[lla] = {|@words|
         }
         &'lla;diff'= {
             cand --git-ref 'Git reference to compare against (default: HEAD)'
+            cand --exact 'Compare contents of equal-sized files'
             cand --git 'Compare the directory against a git reference instead of another directory'
             cand -h 'Print help information'
             cand --help 'Print help information'
@@ -151,17 +163,63 @@ set edit:completion:arg-completer[lla] = {|@words|
             cand --help 'Print help information'
         }
         &'lla;scan'= {
-            cand --top 'How many items to list per section in the summary (default: 10)'
+            cand --top 'Limit each summary section (default: 10)'
+            cand --pin 'Protect a path during this scan (repeatable)'
+            cand --protect 'Persistently protect a file or folder'
+            cand --unprotect 'Remove a persistent pin'
+            cand --restore 'Restore a managed quarantine item without overwriting'
+            cand --save 'Save uncapped usage totals to a new file'
+            cand --compare 'Compare this scan with a saved usage baseline'
+            cand --retain 'Keep the newest N managed baselines (default: 10)'
             cand --report 'Print a summary instead of opening the interactive view'
             cand --json 'Print the results as JSON'
-            cand --no-duplicates 'Skip looking for duplicate files after the scan'
+            cand --no-duplicates 'Skip duplicate verification'
+            cand --quarantine 'Use managed quarantine instead of system Trash for d'
+            cand --pins 'List persistent protections'
+            cand --history 'Show cleanup results and available restore IDs'
+            cand --remember 'Save a managed baseline for this scan'
+            cand --baselines 'List local disk usage baselines'
+            cand --clear-baselines 'Clear managed usage baselines, keeping recovery data'
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;snapshot'= {
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+            cand save 'Save metadata, optionally including content hashes'
+            cand diff 'Compare an inventory with a directory or another snapshot'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'lla;snapshot;save'= {
+            cand -o 'o'
+            cand --output 'output'
+            cand --hash 'Read and hash regular files'
+            cand --json 'Print a JSON summary'
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;snapshot;diff'= {
+            cand --json 'Print a JSON summary'
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;snapshot;help'= {
+        }
+        &'lla;project'= {
+            cand --json 'Show project data as JSON'
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;doctor'= {
+            cand --json 'Print diagnostic records as JSON'
             cand -h 'Print help information'
             cand --help 'Print help information'
         }
         &'lla;install'= {
             cand --git 'Install a plugin from a GitHub repository URL'
             cand --dir 'Install a plugin from a local directory'
-            cand --prebuilt 'Install plugins from the latest prebuilt release (default)'
+            cand --all 'Explicitly install every plugin in the selected source'
+            cand --prebuilt 'Install prebuilt plugins for this release channel (default)'
             cand -h 'Print help information'
             cand --help 'Print help information'
         }
@@ -174,9 +232,39 @@ set edit:completion:arg-completer[lla] = {|@words|
             cand --args 'Arguments for the plugin action (alternative to positional)'
             cand -h 'Print help information'
             cand --help 'Print help information'
+            cand search 'Search the bundled and installed plugin catalogs offline'
+            cand fields 'List typed plugin fields available for --sort and --where'
+            cand doctor 'Load plugins and check their runtime contracts'
+            cand remove 'Remove a managed plugin package and retain its data'
+            cand info 'Inspect an installed package without running plugin code'
+            cand permissions 'Show declared permissions without running plugin code'
             cand run 'Run a typed plugin action'
             cand migrate 'Migrate official v1/v2 plugins to API v3'
             cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'lla;plugin;search'= {
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;plugin;fields'= {
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;plugin;doctor'= {
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;plugin;remove'= {
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;plugin;info'= {
+            cand -h 'Print help information'
+            cand --help 'Print help information'
+        }
+        &'lla;plugin;permissions'= {
+            cand -h 'Print help information'
+            cand --help 'Print help information'
         }
         &'lla;plugin;run'= {
             cand --output 'output'
@@ -184,7 +272,7 @@ set edit:completion:arg-completer[lla] = {|@words|
             cand --help 'Print help information'
         }
         &'lla;plugin;migrate'= {
-            cand --prebuilt 'Use the official 0.6.0 prebuilt plugin bundle'
+            cand --prebuilt 'Use the official prebuilt plugin bundle'
             cand -h 'Print help information'
             cand --help 'Print help information'
         }
@@ -216,6 +304,7 @@ set edit:completion:arg-completer[lla] = {|@words|
             cand --help 'Print help information'
         }
         &'lla;config;diff'= {
+            cand --exact 'Compare contents of equal-sized files'
             cand --default 'Diff against the built-in defaults'
             cand -h 'Print help information'
             cand --help 'Print help information'
@@ -227,8 +316,9 @@ set edit:completion:arg-completer[lla] = {|@words|
             cand --help 'Print help information'
         }
         &'lla;upgrade'= {
-            cand -v 'Upgrade to a specific release tag (defaults to the latest release)'
-            cand --version 'Upgrade to a specific release tag (defaults to the latest release)'
+            cand --channel 'Choose a channel (defaults to the running build''s channel)'
+            cand -v 'Install an exact release tag instead of selecting a channel'
+            cand --version 'Install an exact release tag instead of selecting a channel'
             cand --path 'Install location for the lla binary (defaults to the current executable path)'
             cand -h 'Print help information'
             cand --help 'Print help information'

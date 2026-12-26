@@ -2,6 +2,7 @@ use colored::Colorize;
 use dialoguer::MultiSelect;
 use lazy_static::lazy_static;
 use lla_plugin_sdk::{interface::proto, ActionArguments, Plugin};
+use lla_plugin_utils::transfer::{self, Mode};
 use lla_plugin_utils::{
     config::PluginConfig,
     run_cli_action,
@@ -186,54 +187,6 @@ impl FileCopierPlugin {
         }
     }
 
-    fn copy_directory_recursively(src: &Path, dst: &Path) -> Result<(), String> {
-        if !src.is_dir() {
-            return Err(format!("{} is not a directory", src.display()));
-        }
-
-        fs::create_dir_all(dst)
-            .map_err(|e| format!("Failed to create directory {}: {}", dst.display(), e))?;
-
-        for entry in fs::read_dir(src)
-            .map_err(|e| format!("Failed to read directory {}: {}", src.display(), e))?
-        {
-            let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
-            let path = entry.path();
-            let dest_path = dst.join(path.file_name().ok_or("Invalid file name")?);
-
-            if path.is_dir() {
-                Self::copy_directory_recursively(&path, &dest_path)?;
-            } else {
-                fs::copy(&path, &dest_path).map_err(|e| {
-                    format!(
-                        "Failed to copy {} to {}: {}",
-                        path.display(),
-                        dest_path.display(),
-                        e
-                    )
-                })?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn copy_item(src: &Path, dst: &Path) -> Result<(), String> {
-        if src.is_dir() {
-            Self::copy_directory_recursively(src, dst)
-        } else {
-            fs::copy(src, dst).map_err(|e| {
-                format!(
-                    "Failed to copy {} to {}: {}",
-                    src.display(),
-                    dst.display(),
-                    e
-                )
-            })?;
-            Ok(())
-        }
-    }
-
     fn add_action(args: &[String]) -> Result<(), String> {
         let mut plugin = Self::new();
         let dir = Self::get_directory(args.first().map(|s| s.as_str()))?;
@@ -268,7 +221,9 @@ impl FileCopierPlugin {
         }
 
         for &idx in &selections {
-            plugin.clipboard.add(entries[idx].clone());
+            plugin
+                .clipboard
+                .add(transfer::resolve(&entries[idx]).map_err(|e| e.to_string())?);
         }
 
         plugin.clipboard.save()?;
@@ -283,66 +238,46 @@ impl FileCopierPlugin {
     }
 
     fn copy_all_action(args: &[String]) -> Result<(), String> {
-        let plugin = Self::new();
-        let items = plugin.clipboard.get_items().clone();
-
-        if items.is_empty() {
-            println!("{} Clipboard is empty", "Info:".bright_blue());
-            return Ok(());
-        }
-
-        let target_dir = Self::get_directory(args.first().map(|s| s.as_str()))?;
-
-        for path in items {
-            let new_path = target_dir.join(path.file_name().ok_or("Invalid file name")?);
-            Self::copy_item(&path, &new_path)?;
-        }
-
-        println!(
-            "{} Copied all items to {}",
-            "Success:".bright_green(),
-            target_dir.display()
-        );
-        Ok(())
+        Self::transfer_items(args, false)
     }
 
     fn copy_partial_action(args: &[String]) -> Result<(), String> {
+        Self::transfer_items(args, true)
+    }
+
+    fn transfer_items(args: &[String], partial: bool) -> Result<(), String> {
         let plugin = Self::new();
-        let items: Vec<PathBuf> = plugin.clipboard.get_items().iter().cloned().collect();
-
+        let mut items = plugin
+            .clipboard
+            .get_items()
+            .iter()
+            .map(|p| transfer::resolve(p).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
         if items.is_empty() {
-            println!("{} Clipboard is empty", "Info:".bright_blue());
+            println!("Clipboard is empty");
             return Ok(());
         }
-
-        let item_strings: Vec<String> = items.iter().map(|p| p.display().to_string()).collect();
-
-        let theme = LlaDialoguerTheme::default();
-        let selections = MultiSelect::with_theme(&theme)
-            .with_prompt("Select items to copy")
-            .items(&item_strings)
-            .interact()
-            .map_err(|e| format!("Failed to show selector: {}", e))?;
-
-        if selections.is_empty() {
-            println!("{} No items selected", "Info:".bright_blue());
-            return Ok(());
+        items.sort();
+        if partial {
+            let choices = items.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>();
+            let selected = MultiSelect::with_theme(&LlaDialoguerTheme::default())
+                .with_prompt("Select items to copy")
+                .items(&choices)
+                .interact()
+                .map_err(|e| e.to_string())?;
+            items = selected.iter().map(|i| items[*i].clone()).collect();
         }
-
-        let target_dir = Self::get_directory(args.first().map(|s| s.as_str()))?;
-
-        for &idx in &selections {
-            let path = &items[idx];
-            let new_path = target_dir.join(path.file_name().ok_or("Invalid file name")?);
-            Self::copy_item(path, &new_path)?;
-        }
-
-        println!(
-            "{} Copied {} items to {}",
-            "Success:".bright_green(),
-            selections.len(),
-            target_dir.display()
-        );
+        let dir = Self::get_directory(args.first().map(String::as_str))?;
+        let pairs = transfer::unique_sources(items)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|src| {
+                let dest = dir.join(src.file_name().expect("resolved name"));
+                (src, dest)
+            })
+            .collect();
+        let count = transfer::interactive(pairs, Mode::Copy, |_, _| Ok(()))?;
+        println!("Completed {count} transfers");
         Ok(())
     }
 

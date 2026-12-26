@@ -24,6 +24,13 @@ name = "complexity_metrics"
 type = "string"
 filterable = true
 
+[[fields]]
+name = "cyclomatic_complexity"
+type = "integer"
+description = "Estimated branch and loop count for a supported source file"
+sortable = true
+filterable = true
+
 [[actions]]
 id = "set-thresholds"
 description = "Set complexity thresholds"

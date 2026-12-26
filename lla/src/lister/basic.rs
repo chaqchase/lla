@@ -16,7 +16,8 @@ impl FileLister for BasicLister {
 
         let entries = fs::read_dir(directory)?;
         // No config available here; exclusion is applied later in list_and_decorate_files
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry?;
             let p = entry.path();
             // Skip current and parent dir entries if the underlying FS yields them
             if p.file_name()

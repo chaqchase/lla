@@ -116,7 +116,10 @@ impl FileFormatter for TreeFormatter {
         let names: Vec<String> = files
             .iter()
             .map(|entry| {
-                let name = render_entry_name(entry, self.show_icons);
+                let mut name = render_entry_name(entry, self.show_icons);
+                if let Some(change) = entry.custom_fields.get("change_status") {
+                    name = format!("[{change}] {name}");
+                }
                 let fields = plugin_manager.format_fields(entry, "tree").join(" ");
                 if fields.is_empty() {
                     name

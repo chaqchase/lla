@@ -4,6 +4,7 @@ dist/
 sdk/tests/fixtures/*/Cargo.lock
 
 .cache/
+__pycache__/
 
 completions/*
 !completions/*.bash
@@ -11,3 +12,11 @@ completions/*
 !completions/_lla
 !completions/*.ps1
 !completions/*.elv
+
+# Workspace members resolve against the root Cargo.lock.
+/interface/Cargo.lock
+/lla/Cargo.lock
+/macros/Cargo.lock
+/plugins/*/Cargo.lock
+/sdk/Cargo.lock
+/utils/Cargo.lock

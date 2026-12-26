@@ -4,20 +4,25 @@ on:
   pull_request:
     types: [closed]
     branches: [main]
-  push:
-    tags:
-      - "v*.*.*"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag to publish or resume (for example v0.5.5)
+        description: Approved preview tag or existing stable tag to resume
         required: true
+      release_pr:
+        description: Original merged PR number for stable recovery
+        required: false
+      preview_sha:
+        description: Full commit SHA on the matching preview branch
+        required: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.ref_name }}
+  # Serialize automatic publication and explicit recovery under the same
+  # lock. Unrelated closed PRs cannot supersede a pending release.
+  group: ${{ (github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged && contains(github.event.pull_request.labels.*.name, 'release'))) && 'lla-publication' || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -29,112 +34,112 @@ env:
 jobs:
   validate:
     name: Validate Release
+    permissions:
+      contents: write
+      pull-requests: read
     if: |
-      github.event_name != 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/preview/'))) ||
       (github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'release'))
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.context.outputs.release_tag }}
       release_version: ${{ steps.context.outputs.release_version }}
+      release_channel: ${{ steps.context.outputs.release_channel }}
+      release_sha: ${{ steps.merge.outputs.sha }}
     steps:
+      - name: Resolve the approved commit
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          RELEASE_PR: ${{ inputs.release_pr }}
+          PREVIEW_SHA: ${{ inputs.preview_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/preview/* ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -z "$RELEASE_PR" ]]
+            [[ "$PREVIEW_SHA" == "$GITHUB_SHA" ]]
+            MERGE_SHA="$PREVIEW_SHA"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ -z "$PREVIEW_SHA" && "$RELEASE_PR" =~ ^[1-9][0-9]*$ ]]
+            MERGE_SHA="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$RELEASE_PR" |
+              jq -er 'select(.merged and .base.ref == "main" and any(.labels[]; .name == "release")) | .merge_commit_sha')"
+          fi
+          [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.event_name == 'pull_request' && 'main' || github.ref }}
+          ref: ${{ steps.merge.outputs.sha }}
 
-      - name: Resolve release context
+      - name: Validate channel, source and version
         id: context
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            release_tag="${{ inputs.release_tag }}"
-          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            source .github/scripts/release_helpers.sh
-            release_tag="v$(workspace_version)"
-          else
-            release_tag="${GITHUB_REF_NAME}"
-          fi
-          release_version="${release_tag#v}"
-          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
-          echo "release_version=$release_version" >> "$GITHUB_OUTPUT"
-
-      - name: Validate tag, versions, changelog, and release state
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.context.outputs.release_tag }}
-          RELEASE_VERSION: ${{ steps.context.outputs.release_version }}
-          ALLOW_EXISTING_RELEASE: ${{ github.event_name == 'workflow_dispatch' }}
-          CREATE_RELEASE_TAG: ${{ github.event_name == 'pull_request' }}
+          RELEASE_SHA: ${{ steps.merge.outputs.sha }}
+          RESUME_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           source .github/scripts/release_helpers.sh
-
-          validate_semver_tag "$RELEASE_TAG"
-          validate_release_versions "$RELEASE_VERSION"
-          validate_changelog_section "$RELEASE_VERSION"
-          validate_crates_io_state "$RELEASE_VERSION"
-
-          if [[ "$CREATE_RELEASE_TAG" == "true" ]]; then
-            if git rev-parse "$RELEASE_TAG" >/dev/null 2>&1; then
-              log_note "Tag $RELEASE_TAG already exists"
-            else
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git tag "$RELEASE_TAG"
-              git push origin "$RELEASE_TAG"
-            fi
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SHA" ]]
+          version="$(workspace_version)"
+          tag="v$version"
+          channel="$(release_channel "$tag")"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$RESUME_TAG" != "$tag" ]]; then
+            log_error "Requested tag does not match the checked-out source"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/preview/* ]]; then
+            verify_preview_source "$tag" "$RELEASE_SHA"
+            git merge-base --is-ancestor origin/main "$RELEASE_SHA"
+          else
+            [[ "$channel" == stable ]] || { log_error "Use a dedicated preview branch"; exit 1; }
+            git merge-base --is-ancestor "$RELEASE_SHA" origin/main
+          fi
+          validate_release_versions "$version"
+          validate_changelog_section "$version"
+          require_unpublished_release "$tag"
+          if [[ "$channel" == stable ]]; then
+            validate_crates_io_state "$version"
           fi
 
-          validate_tag_on_main "$RELEASE_TAG"
-
-          if gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' >/tmp/release_is_draft 2>/dev/null; then
-            is_draft="$(cat /tmp/release_is_draft)"
-            if [[ "$ALLOW_EXISTING_RELEASE" != "true" && "$is_draft" != "true" ]]; then
-              log_error "Release $RELEASE_TAG already exists and is published. Use workflow_dispatch to intentionally resume it."
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            verify_release_tag "$tag" "$RELEASE_SHA"
+            if [[ "$GITHUB_EVENT_NAME" == "pull_request" && "$GITHUB_RUN_ATTEMPT" == "1" ]]; then
+              log_error "$tag already exists. Resume only the original failed publication."
               exit 1
             fi
+          elif [[ "$channel" == preview ]]; then
+            log_note "Preview tagging waits for all package checks"
+          elif [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$channel" == stable ]] && crate_version_published "lla_plugin_interface" "$version"; then
+              log_error "Version $version is already in use on crates.io"
+              exit 1
+            fi
+            git tag "$tag" "$RELEASE_SHA"
+            git push origin "refs/tags/$tag:refs/tags/$tag"
+          else
+            log_error "A resumed release requires an existing tag"
+            exit 1
           fi
+
+          if [[ "$channel" == stable ]]; then
+            validate_tag_on_main "$tag"
+            verify_release_tag "$tag" "$RELEASE_SHA"
+          fi
+          {
+            echo "release_tag=$tag"
+            echo "release_version=$version"
+            echo "release_channel=$channel"
+          } >> "$GITHUB_OUTPUT"
 
   quality:
     name: Release Quality Gates
     needs: validate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.validate.outputs.release_tag }}
-
-      - name: Setup Protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          version: "35.1"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: wasm32-wasip2
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: |
-          cargo clippy -p lla --all-targets -- -D warnings
-          cargo clippy -p lla --no-default-features --all-targets -- -D warnings
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      - name: Run tests
-        run: |
-          cargo test --workspace
-          cargo test -p lla --features wasm-plugins
-
-      - name: Build WASM component SDK fixture
-        run: cargo build --manifest-path sdk/tests/fixtures/wasm_component/Cargo.toml --target wasm32-wasip2
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ needs.validate.outputs.release_sha }}
 
   build_core:
     name: Build CLI (${{ matrix.artifact_name }})
@@ -164,6 +169,10 @@ jobs:
             target: aarch64-unknown-linux-musl
             artifact_name: lla-linux-arm64-musl
             libc: musl
+          - os: ubuntu-latest
+            target: i686-unknown-linux-musl
+            artifact_name: lla-linux-i686-musl
+            libc: musl
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact_name: lla-macos-amd64
@@ -179,7 +188,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Setup Protoc
         if: runner.os != 'Windows'
@@ -211,11 +220,11 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           if [[ "${{ matrix.libc }}" == "musl" ]]; then
-            cargo zigbuild --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
+            cargo zigbuild --locked --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
           elif [[ "${{ runner.os }}" == "Linux" ]]; then
-            cargo zigbuild --release --target "${{ matrix.target }}.${GLIBC_BASELINE}" -p lla --features wasm-plugins
+            cargo zigbuild --locked --release --target "${{ matrix.target }}.${GLIBC_BASELINE}" -p lla --features wasm-plugins
           else
-            cargo build --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
+            cargo build --locked --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
           fi
 
       - name: Build release binary (Windows)
@@ -223,7 +232,7 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
+        run: cargo build --locked --release --target "${{ matrix.target }}" -p lla --features wasm-plugins
 
       - name: Verify glibc baseline
         if: matrix.libc == 'gnu'
@@ -251,44 +260,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $binary = "target/${{ matrix.target }}/release/lla.exe"
-          Copy-Item $binary "${{ matrix.artifact_name }}"
-          & $binary --help | Out-Null
-          & $binary --version | Out-Null
-          $license = (& $binary --license) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to print the embedded license' }
-          if ($license -ne ((Get-Content -LiteralPath LICENSE) -join "`n")) {
-            throw 'Embedded license does not match LICENSE'
-          }
-          foreach ($shell in @('bash', 'fish', 'zsh', 'powershell', 'elvish')) {
-            $completion = (& $binary completion $shell) -join "`n"
-            if ($LASTEXITCODE -ne 0 -or $completion -notmatch 'lla') {
-              throw "Failed to generate $shell completions"
-            }
-          }
-          $fixture = Join-Path $env:RUNNER_TEMP "lla-release-smoke"
-          New-Item -ItemType Directory -Force $fixture | Out-Null
-          $fixtureFile = Join-Path $fixture "fixture.txt"
-          [System.IO.File]::WriteAllBytes($fixtureFile, [byte[]](97, 98, 99))
-          if (-not (Test-Path -LiteralPath $fixtureFile -PathType Leaf)) {
-            throw "Windows smoke fixture was not created: $fixtureFile"
-          }
-          if ((Get-Item -LiteralPath $fixtureFile).Length -ne 3) {
-            throw "Windows smoke fixture has an unexpected size"
-          }
-          $rawJson = (& $binary --json $fixture) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw "Windows JSON smoke test failed: $rawJson" }
-          $json = $rawJson | ConvertFrom-Json
-          if (@($json).Count -ne 1) { throw "Windows JSON smoke test returned an unexpected entry count: $rawJson" }
-          $entry = @($json)[0]
-          foreach ($field in @('owner_user', 'owner_group', 'inode', 'hard_links', 'allocated_size_bytes', 'security_context', 'mount_point', 'mount_source', 'filesystem')) {
-            if ($null -ne $entry.$field) { throw "Windows JSON field '$field' must be null" }
-          }
-          $imports = (& llvm-readobj --coff-imports $binary) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to inspect Windows PE imports' }
-          if ($imports -match '(?i)(VCRUNTIME|MSVCP)[0-9_]*\.dll') {
-            throw "Windows binary imports the redistributable MSVC runtime"
-          }
+          Copy-Item "target/${{ matrix.target }}/release/lla.exe" "${{ matrix.artifact_name }}"
+          ./.github/scripts/smoke_test_windows.ps1 -Target "${{ matrix.target }}" -Binary "${{ matrix.artifact_name }}"
+
+      - name: Test PowerShell installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test_install_ps1.ps1 -Binary "${{ matrix.artifact_name }}" -ExpectedAsset "${{ matrix.artifact_name }}"
+
+      - name: Test installer with Windows PowerShell 5.1
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: powershell
+        run: ./scripts/test_install_ps1.ps1 -Binary "${{ matrix.artifact_name }}" -ExpectedAsset "${{ matrix.artifact_name }}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -303,7 +286,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Start NetBSD VM
         uses: vmactions/netbsd-vm@v1
@@ -316,20 +299,16 @@ jobs:
       - name: Install Rust
         shell: netbsd-sh {0}
         run: |
+          set -eu
           pkg_add curl
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
 
       - name: Build and verify native NetBSD binary
         shell: netbsd-sh {0}
         run: |
+          set -eu
           . "$HOME/.cargo/env"
-          cargo build --release -p lla
-          if cargo tree -p lla -i wasmtime >/dev/null 2>&1; then
-            echo "NetBSD release dependency graph unexpectedly includes Wasmtime" 1>&2
-            exit 1
-          fi
-          ./target/release/lla --help >/dev/null
-          cp target/release/lla lla-netbsd-amd64
+          sh .github/scripts/build_netbsd.sh
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -339,7 +318,7 @@ jobs:
 
   build_plugins:
     name: Build Plugins (${{ matrix.os_label }}-${{ matrix.arch_label }})
-    needs: validate
+    needs: [validate, build_core]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -376,7 +355,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -409,22 +388,29 @@ jobs:
           mapfile -t plugins < <(find "dist/plugins-${{ matrix.os_label }}-${{ matrix.arch_label }}" -type f -name '*.so' | sort)
           .github/scripts/check_glibc_baseline.sh "$GLIBC_BASELINE" "${plugins[@]}"
 
-      - name: Verify Plugin Platform v3
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-apple-darwin' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-pc-windows-msvc'
-        shell: bash
-        run: ./scripts/verify_plugins_v3.sh "dist/plugins-${{ matrix.os_label }}-${{ matrix.arch_label }}"
+      - name: Verify archives for cross-built Linux plugins
+        if: matrix.os_label == 'linux' && matrix.arch_label != 'amd64'
+        run: python3 scripts/verify_plugin_archives.py "dist/plugins-linux-${{ matrix.arch_label }}"
 
-      - name: Verify Windows plugin PE imports
-        if: matrix.os_label == 'windows'
-        shell: pwsh
+      - name: Download matching CLI artifact
+        if: matrix.os_label != 'linux' || matrix.arch_label == 'amd64'
+        uses: actions/download-artifact@v4
+        with:
+          name: core-lla-${{ matrix.os_label }}-${{ matrix.arch_label }}${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: packaged-cli
+
+      - name: Verify extracted plugins with the matching release CLI
+        if: matrix.os_label != 'linux' || matrix.arch_label == 'amd64'
+        shell: bash
         run: |
-          Get-ChildItem "dist/plugins-windows-${{ matrix.arch_label }}" -Recurse -Filter *.dll | ForEach-Object {
-            $imports = (& llvm-readobj --coff-imports $_.FullName) -join "`n"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to inspect PE imports for '$($_.FullName)'" }
-            if ($imports -match '(?i)(VCRUNTIME|MSVCP)[0-9_]*\.dll') {
-              throw "Plugin '$($_.Name)' imports the redistributable MSVC runtime"
-            }
-          }
+          binary="packaged-cli/lla-${{ matrix.os_label }}-${{ matrix.arch_label }}${{ runner.os == 'Windows' && '.exe' || '' }}"
+          chmod +x "$binary"
+          ./scripts/verify_plugins_v3.sh "dist/plugins-${{ matrix.os_label }}-${{ matrix.arch_label }}" "$binary"
+
+      - name: Verify Windows plugin architectures and imports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/smoke_test_windows.ps1 -Target "${{ matrix.target }}" -Plugins "dist/plugins-windows-${{ matrix.arch_label }}"
 
       - name: Upload plugin artifacts (Unix)
         if: matrix.os_label != 'windows'
@@ -456,10 +442,13 @@ jobs:
           - arch: arm64
             platform: linux/arm64
             artifact_name: lla-linux-arm64-musl
+          - arch: i686
+            platform: linux/386
+            artifact_name: lla-linux-i686-musl
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - uses: docker/setup-qemu-action@v3
 
@@ -478,6 +467,7 @@ jobs:
 
   build_packages:
     name: Build OS Packages
+    if: needs.validate.outputs.release_channel == 'stable'
     needs: [validate, build_core]
     runs-on: ubuntu-latest
     env:
@@ -485,7 +475,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Download Linux CLI binaries
         uses: actions/download-artifact@v4
@@ -494,76 +484,12 @@ jobs:
           pattern: core-lla-linux-*
           merge-multiple: true
 
-      - name: Install nFPM
+      - uses: docker/setup-qemu-action@v3
+
+      - name: Build and test Linux packages
         run: |
-          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
-          sudo apt-get update
-          sudo apt-get install -y nfpm gettext-base
-          nfpm --version
-
-      - name: Generate packages
-        run: |
-          set -euo pipefail
-          mkdir -p packages
-
-          for binary in core_binaries/lla-linux-amd64 core_binaries/lla-linux-arm64 core_binaries/lla-linux-i686; do
-            [ -f "$binary" ] || continue
-            artifact_name="$(basename "$binary")"
-
-            case "$artifact_name" in
-              lla-linux-amd64)
-                ARCH="amd64"
-                DEB_ARCH="amd64"
-                RPM_ARCH="x86_64"
-                APK_ARCH="x86_64"
-                PACMAN_ARCH="x86_64"
-                APK_BINARY="core_binaries/lla-linux-amd64-musl"
-                ;;
-              lla-linux-arm64)
-                ARCH="arm64"
-                DEB_ARCH="arm64"
-                RPM_ARCH="aarch64"
-                APK_ARCH="aarch64"
-                PACMAN_ARCH="aarch64"
-                APK_BINARY="core_binaries/lla-linux-arm64-musl"
-                ;;
-              lla-linux-i686)
-                ARCH="386"
-                DEB_ARCH="i386"
-                RPM_ARCH="i686"
-                APK_ARCH="x86"
-                PACMAN_ARCH="i686"
-                APK_BINARY="$binary"
-                ;;
-              *)
-                echo "Skipping unsupported artifact $artifact_name"
-                continue
-                ;;
-            esac
-
-            export VERSION="$RELEASE_VERSION"
-            export ARCH
-            export BINARY_PATH="$binary"
-
-            tmp_config="$(mktemp)"
-            envsubst < nfpm.yaml > "$tmp_config"
-
-            nfpm pkg --config "$tmp_config" --packager deb --target "packages/lla_${VERSION}_${DEB_ARCH}.deb"
-            nfpm pkg --config "$tmp_config" --packager rpm --target "packages/lla-${VERSION}-1.${RPM_ARCH}.rpm"
-            nfpm pkg --config "$tmp_config" --packager archlinux --target "packages/lla-${VERSION}-1-${PACMAN_ARCH}.pkg.tar.zst"
-
-            rm -f "$tmp_config"
-
-            if [[ ! -f "$APK_BINARY" ]]; then
-              echo "Missing APK binary: $APK_BINARY" 1>&2
-              exit 1
-            fi
-            export BINARY_PATH="$APK_BINARY"
-            apk_config="$(mktemp)"
-            envsubst < nfpm.yaml > "$apk_config"
-            nfpm pkg --config "$apk_config" --packager apk --target "packages/lla-${VERSION}-r0.${APK_ARCH}.apk"
-            rm -f "$apk_config"
-          done
+          command -v envsubst || sudo apt-get install -y gettext-base
+          .github/scripts/package_linux.sh
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
@@ -578,7 +504,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Create themes archive
         run: find themes -name "*.toml" -type f | sort | zip themes.zip -@
@@ -591,6 +517,15 @@ jobs:
 
   collect_assets:
     name: Verify Release Assets
+    # Only a preview may skip OS packages. Every other direct gate must pass.
+    if: |
+      !cancelled() &&
+      needs.validate.result == 'success' && needs.quality.result == 'success' &&
+      needs.build_core.result == 'success' && needs.build_netbsd.result == 'success' &&
+      needs.build_plugins.result == 'success' && needs.test_musl.result == 'success' &&
+      needs.package_themes.result == 'success' &&
+      ((needs.validate.outputs.release_channel == 'stable' && needs.build_packages.result == 'success') ||
+       (needs.validate.outputs.release_channel == 'preview' && needs.build_packages.result == 'skipped'))
     needs: [validate, quality, build_core, build_netbsd, build_plugins, test_musl, build_packages, package_themes]
     runs-on: ubuntu-latest
     env:
@@ -599,7 +534,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -612,13 +547,16 @@ jobs:
           source .github/scripts/release_helpers.sh
 
           mkdir -p release_assets
-          find raw_assets -type f -print0 | while IFS= read -r -d '' asset; do
+          # The i686 musl build is only distributed inside the Alpine x86 package.
+          find raw_assets -path raw_assets/core-lla-linux-i686-musl -prune -o -type f -print0 | while IFS= read -r -d '' asset; do
             cp "$asset" "release_assets/$(basename "$asset")"
           done
 
           generate_checksums release_assets release_assets/SHA256SUMS
           write_expected_assets "$RELEASE_VERSION" EXPECTED_ASSETS
           check_expected_files EXPECTED_ASSETS release_assets
+          diff -u <(sort EXPECTED_ASSETS) <(find release_assets -type f -printf '%f\n' | sort)
+          (cd release_assets && sha256sum --strict --check SHA256SUMS)
           create_release_notes "$RELEASE_TAG" "$RELEASE_VERSION" release_assets/SHA256SUMS RELEASE_NOTES.md
           cp RELEASE_NOTES.md release_assets/RELEASE_NOTES.md
 
@@ -630,6 +568,7 @@ jobs:
 
   publish_crates:
     name: Publish Crates
+    if: needs.validate.outputs.release_channel == 'stable'
     needs: [validate, collect_assets]
     runs-on: ubuntu-latest
     env:
@@ -638,7 +577,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Setup Protoc
         uses: arduino/setup-protoc@v3
@@ -653,10 +592,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Publish crates.io packages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          RELEASE_SHA: ${{ needs.validate.outputs.release_sha }}
         run: |
           set -euo pipefail
           source .github/scripts/release_helpers.sh
 
+          verify_release_tag "$RELEASE_TAG" "$RELEASE_SHA"
+          require_unpublished_release "$RELEASE_TAG"
+          [[ "$(release_channel "$RELEASE_TAG")" == stable && "$RELEASE_TAG" == "v$RELEASE_VERSION" ]]
           if [[ -z "${CRATES_IO_TOKEN:-}" ]]; then
             log_error "CRATES_IO_TOKEN secret is required"
             exit 1
@@ -675,7 +621,7 @@ jobs:
             cargo publish -p "$crate_name" --token "$CRATES_IO_TOKEN"
 
             if [[ "$wait_after" == "true" ]]; then
-              for attempt in {1..30}; do
+              for _ in {1..30}; do
                 if crate_version_published "$crate_name" "$RELEASE_VERSION"; then
                   log_note "$crate_name $RELEASE_VERSION is visible on crates.io"
                   return 0
@@ -691,10 +637,17 @@ jobs:
           publish_crate_if_needed "lla_plugin_sdk_macros" true
           publish_crate_if_needed "lla_plugin_sdk" true
           publish_crate_if_needed "lla_plugin_utils" true
-          publish_crate_if_needed "lla" false
+          publish_crate_if_needed "lla" true
 
   publish_release:
     name: Publish GitHub Release
+    permissions:
+      contents: write
+    if: |
+      !cancelled() &&
+      needs.validate.result == 'success' && needs.collect_assets.result == 'success' &&
+      ((needs.validate.outputs.release_channel == 'stable' && needs.publish_crates.result == 'success') ||
+       (needs.validate.outputs.release_channel == 'preview' && needs.publish_crates.result == 'skipped'))
     needs: [validate, collect_assets, publish_crates]
     runs-on: ubuntu-latest
     env:
@@ -704,7 +657,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.validate.outputs.release_tag }}
+          ref: ${{ needs.validate.outputs.release_sha }}
 
       - name: Download verified release assets
         uses: actions/download-artifact@v4
@@ -712,11 +665,25 @@ jobs:
           name: verified-release-assets
           path: release_assets
 
+      - name: Pin the tested preview and record the current stable release
+        if: needs.validate.outputs.release_channel == 'preview'
+        env:
+          PREVIEW_SHA: ${{ needs.validate.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/release_helpers.sh
+          verify_preview_source "$RELEASE_TAG" "$PREVIEW_SHA"
+          require_unpublished_release "$RELEASE_TAG"
+          stable="$(latest_stable_tag)"
+          echo "STABLE_BEFORE=$stable" >> "$GITHUB_ENV"
+          git push origin "$PREVIEW_SHA:refs/tags/$RELEASE_TAG"
+
       - name: Create or update draft release
         run: |
           set -euo pipefail
           source .github/scripts/release_helpers.sh
-          ensure_release_exists "$RELEASE_TAG" "Release ${RELEASE_TAG}" "release_assets/RELEASE_NOTES.md" true
+          verify_release_tag "$RELEASE_TAG" "$(git rev-parse HEAD)"
+          ensure_release_exists "$RELEASE_TAG" "Release ${RELEASE_TAG}" "release_assets/RELEASE_NOTES.md"
 
       - name: Upload release assets
         run: |
@@ -734,16 +701,27 @@ jobs:
           set -euo pipefail
           source .github/scripts/release_helpers.sh
           write_expected_assets "$RELEASE_VERSION" EXPECTED_ASSETS
-          while IFS= read -r asset; do
-            [[ -z "$asset" ]] && continue
-            if ! asset_exists "$RELEASE_TAG" "$asset"; then
-              log_error "Release $RELEASE_TAG is missing uploaded asset $asset"
-              exit 1
-            fi
-          done < EXPECTED_ASSETS
+          # Existing draft assets must have the same bytes as the verified
+          # build. Never silently reuse a file based only on its name.
+          mkdir -p uploaded
+          gh release download "$RELEASE_TAG" --dir uploaded
+          check_expected_files EXPECTED_ASSETS uploaded
+          cmp release_assets/SHA256SUMS uploaded/SHA256SUMS
+          (cd uploaded && sha256sum --strict --check SHA256SUMS)
+          diff -u <(sort EXPECTED_ASSETS) <(find uploaded -type f -printf '%f\n' | sort)
 
       - name: Publish release
         run: |
           set -euo pipefail
           source .github/scripts/release_helpers.sh
+          verify_release_tag "$RELEASE_TAG" "$(git rev-parse HEAD)"
+          if [[ -n "${STABLE_BEFORE:-}" ]]; then
+            stable="$(latest_stable_tag)"
+            [[ "$stable" == "$STABLE_BEFORE" ]]
+          fi
           publish_release "$RELEASE_TAG" "Release ${RELEASE_TAG}" "release_assets/RELEASE_NOTES.md"
+          if [[ -n "${STABLE_BEFORE:-}" ]]; then
+            gh release view "$RELEASE_TAG" --json isPrerelease,isDraft | jq -e '.isPrerelease and (.isDraft | not)'
+            stable="$(latest_stable_tag)"
+            [[ "$stable" == "$STABLE_BEFORE" ]]
+          fi

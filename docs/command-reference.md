@@ -8,10 +8,23 @@ lla [OPTIONS] [path]... [SUBCOMMAND]
 ```
 
 The path defaults to `.` and may also be a supported archive or one file.
-With several paths, each directory is listed under a `path:` header like
+With several paths in a human view, each directory is listed under a `path:` header like
 `ls`; a path that cannot be listed is reported and the rest are still listed,
 with exit status 1. If a path has the same name as a subcommand (for example
 a `config` directory), run `lla ./config` to list it.
+
+[Generated help](generated-reference.md) includes every subcommand and typed plugin field. For colliding shortcuts use `--builtin`. Use `./project` or `./doctor` for literal paths.
+
+## New selections and workflows
+
+| Option | Effect |
+| --- | --- |
+| `--changed`, `--since REF` | Review staged, unstaged and untracked paths or compare with a commit. |
+| `--watch` | Follow a single root. Use `--ndjson` to pipe events. |
+| `--explore` | Navigate, preview, mark and act on files. |
+| `--where EXPR` | Require a typed field comparison. Repeat for AND. |
+| `--strict` | Return failure for an unexpectedly incomplete traversal. |
+| `--print0` | Emit raw paths with NUL separators, including picked paths. |
 
 ## Views
 
@@ -81,7 +94,7 @@ See [Filtering and search](filtering-and-search.md) for pattern and range syntax
 | `--hide-group` | | Hide the long-view group column. |
 | `--relative-dates` | | Use relative long-view timestamps. |
 | `--show-group`, `--absolute-dates` | | Turn off `hide_group` / `relative_dates` from config. |
-| `--date-format <format>` | | Set the Chrono date format. |
+| `--date-format <format>` | | Set the strftime date format. |
 | `--inode` | `-i` | Show inode numbers. |
 | `--links` | `-H` | Show hard-link counts. |
 | `--allocated-size` | | Show allocated bytes. |
@@ -118,6 +131,8 @@ See [Machine output](machine-output.md) for schemas.
 | `clean` | Remove invalid plugins. | [Plugins](plugins/README.md) |
 | `completion` | Generate shell completion scripts. | [Configuration](configuration.md#shell-completion) |
 | `config` | View or modify configuration. | [Configuration](configuration.md) |
+| `project`, `doctor` | Inspect a project or installation. | [Diagnostics](project-and-doctor.md) |
+| `snapshot` | Save or compare an inventory. | [Snapshots](workflows.md#compare-folders-without-git) |
 | `diff` | Compare paths or a path against Git. | [Views](views.md#compare-files-and-directories) |
 | `init` | Create configuration interactively or from defaults. | [Getting started](getting-started.md#initialize-lla) |
 | `install` | Install prebuilt, Git, or local plugins. | [Plugins](plugins/README.md#install-plugins) |

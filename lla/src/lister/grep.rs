@@ -36,22 +36,25 @@ pub fn pattern(query: &str) -> Option<Regex> {
 }
 
 /// The matching lines of one file, at most `max_hits`. Binary, unreadable and
-/// very large files give nothing.
-pub fn search_file(path: &Path, pattern: &Regex, max_hits: usize) -> Vec<Hit> {
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    if file
-        .metadata()
-        .map_or(true, |meta| meta.len() > MAX_FILE_BYTES)
-    {
-        return Vec::new();
+/// very large files report a skip instead of a false zero-match result.
+pub fn search_file(path: &Path, pattern: &Regex, max_hits: usize) -> Option<Vec<Hit>> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_FILE_BYTES {
+        return None;
     }
     let mut buffer = Vec::new();
-    if file.take(MAX_FILE_BYTES).read_to_end(&mut buffer).is_err() {
-        return Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    if buffer.len() as u64 > MAX_FILE_BYTES
+        || buffer[..buffer.len().min(BINARY_SNIFF_BYTES)].contains(&0)
+    {
+        return None;
     }
-    search_bytes(&buffer, pattern, max_hits)
+    Some(search_bytes(&buffer, pattern, max_hits))
 }
 
 pub fn search_bytes(buffer: &[u8], pattern: &Regex, max_hits: usize) -> Vec<Hit> {
@@ -59,24 +62,22 @@ pub fn search_bytes(buffer: &[u8], pattern: &Regex, max_hits: usize) -> Vec<Hit>
         return Vec::new();
     }
     let mut hits: Vec<Hit> = Vec::new();
-    // Line number of `counted_to`, so newlines are only counted once.
-    let mut counted_to = 0;
-    let mut line_number = 1u32;
-    let mut last_line_start = usize::MAX;
-    for found in pattern.find_iter(buffer) {
-        let start = memchr::memrchr(b'\n', &buffer[..found.start()]).map_or(0, |at| at + 1);
-        if start == last_line_start {
-            // Another match on a line already reported.
-            continue;
-        }
-        if hits.len() == max_hits {
+    // Skip the rest of a reported line in one step. Re-scanning each
+    // prefix makes long, repetitive minified files quadratic.
+    let mut cursor = 0;
+    let mut number = 1;
+    while hits.len() < max_hits && cursor < buffer.len() {
+        let Some(found) = pattern.find_at(buffer, cursor) else {
             break;
-        }
-        last_line_start = start;
-        line_number += memchr::memchr_iter(b'\n', &buffer[counted_to..start]).count() as u32;
-        counted_to = start;
-        let end = memchr::memchr(b'\n', &buffer[start..]).map_or(buffer.len(), |at| start + at);
-        hits.push(hit(&buffer[start..end], line_number, pattern));
+        };
+        let before = &buffer[cursor..found.start()];
+        let start = cursor + memchr::memrchr(b'\n', before).map_or(0, |i| i + 1);
+        number += memchr::memchr_iter(b'\n', before).count() as u32;
+        let end = memchr::memchr(b'\n', &buffer[found.start()..])
+            .map_or(buffer.len(), |i| found.start() + i);
+        hits.push(hit(&buffer[start..end], number, pattern));
+        number += 1;
+        cursor = end + 1;
     }
     hits
 }
@@ -90,6 +91,7 @@ fn hit(line: &[u8], number: u32, pattern: &Regex) -> Hit {
     let line = &line[indent..];
     let matches: Vec<(usize, usize)> = pattern
         .find_iter(line)
+        .take(MAX_LINE_CHARS)
         .map(|found| (found.start(), found.end()))
         .collect();
 
@@ -102,7 +104,7 @@ fn hit(line: &[u8], number: u32, pattern: &Regex) -> Hit {
     let mut open: Option<usize> = None;
     let mut byte = 0;
     for c in text.chars() {
-        if chars == MAX_LINE_CHARS {
+        if chars >= MAX_LINE_CHARS {
             break;
         }
         if open.is_none() && matches.iter().any(|(start, _)| *start == byte) {

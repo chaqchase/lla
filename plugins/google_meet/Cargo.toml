@@ -6,7 +6,7 @@ edition = "2021"
 
 [dependencies]
 colored = "2.0.0"
-lla_plugin_sdk = { path = "../../sdk" }
+lla_plugin_sdk.workspace = true
 lla_plugin_utils = { path = "../../utils" }
 dirs = "5.0.1"
 serde = { version = "1.0.200", features = ["derive"] }
@@ -16,8 +16,7 @@ bytes = "1.5"
 dialoguer = "0.11.0"
 console = "0.15.7"
 arboard = "3.3.0"
-chrono = "0.4"
-uuid = { version = "1.0", features = ["v4"] }
+jiff.workspace = true
 
 [lib]
 crate-type = ["cdylib"]

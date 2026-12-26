@@ -511,7 +511,7 @@ pub fn select_theme(config: &mut Config) -> Result<()> {
 
     let selected_theme = &themes[selection];
     if selected_theme != &config.theme {
-        config.set_value("theme", selected_theme)?;
+        Config::load(&Config::get_config_path())?.set_value("theme", selected_theme)?;
         println!("✓ {} theme activated", selected_theme.green());
     }
 

@@ -7,7 +7,7 @@ edition = "2021"
 [dependencies]
 lla_plugin_sdk = { path = "../../sdk" }
 lla_plugin_utils = { path = "../../utils" }
-chrono = "0.4.38"
+jiff.workspace = true
 colored = "2.0"
 prost = "0.12"
 bytes = "1.5"

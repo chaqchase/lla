@@ -65,7 +65,7 @@ fn read_varint(data: &[u8], at: &mut usize) -> Option<usize> {
             return Some(value);
         }
         shift += 7;
-        if shift > 63 {
+        if shift >= usize::BITS {
             // Corrupt; report it as data that never completes.
             return None;
         }
@@ -78,7 +78,7 @@ fn record(data: &[u8], at: usize) -> Option<(usize, usize, usize)> {
     let mut at = at;
     let shared = read_varint(data, &mut at)?;
     let rest = read_varint(data, &mut at)?;
-    (at + rest < data.len()).then_some((shared, at, rest))
+    (at.checked_add(rest)? < data.len()).then_some((shared, at, rest))
 }
 
 /// Writes `entries` (relative path, is a folder) to `path`, replacing the old
@@ -140,7 +140,7 @@ pub fn load(path: &Path, mut send: impl FnMut(Vec<(String, bool)>) -> bool) -> i
     loop {
         // Parse every whole record in the buffer.
         while let Some((shared, start, rest)) = record(&data, at) {
-            if shared > previous.len() {
+            if shared > previous.len() || shared.saturating_add(rest) > 128 * 1024 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             previous.truncate(shared);
@@ -163,6 +163,9 @@ pub fn load(path: &Path, mut send: impl FnMut(Vec<(String, bool)>) -> bool) -> i
             break;
         }
         data.drain(..at);
+        if data.len() > 128 * 1024 + 32 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         at = 0;
         let read = gz.read(&mut chunk)?;
         if read == 0 {

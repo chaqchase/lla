@@ -6,7 +6,7 @@ edition = "2021"
 
 [dependencies]
 colored = "2.0.0"
-lla_plugin_sdk = { path = "../../sdk" }
+lla_plugin_sdk.workspace = true
 lla_plugin_utils = { path = "../../utils" }
 dirs = "5.0.1"
 serde = { version = "1.0.200", features = ["derive"] }
@@ -15,13 +15,9 @@ prost = "0.12"
 bytes = "1.5"
 dialoguer = "0.11.0"
 console = "0.15.7"
-chrono = "0.4"
-reqwest = { version = "0.11", default-features = false, features = [
-    "blocking",
-    "rustls-tls",
-] }
+jiff.workspace = true
+reqwest.workspace = true
 indicatif = "0.17"
-rand = "0.8"
 
 [lib]
 crate-type = ["cdylib"]

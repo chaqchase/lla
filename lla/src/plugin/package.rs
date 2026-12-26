@@ -11,12 +11,26 @@ const VERIFICATION_CACHE_FILE: &str = ".lla-verified";
 /// Verifies a package's optional checksum inventory. A present inventory must
 /// cover the runtime entrypoint and, for v3 packages, the manifest.
 pub(crate) fn verify_package_checksums(entrypoint: &Path) -> Result<bool, String> {
+    verify(entrypoint, true)
+}
+
+pub(crate) fn verify_read_only(entrypoint: &Path) -> Result<bool, String> {
+    verify(entrypoint, false)
+}
+
+fn verify(entrypoint: &Path, cache: bool) -> Result<bool, String> {
     let package_dir = entrypoint
         .parent()
         .ok_or_else(|| "plugin entrypoint has no package directory".to_string())?;
     let checksums_path = package_dir.join("checksums.toml");
-    if !checksums_path.is_file() {
+    if !checksums_path.try_exists().map_err(|err| err.to_string())? {
         return Ok(false);
+    }
+    if !super::is_regular_file(&checksums_path) {
+        return Err(format!(
+            "Invalid inventory path {}",
+            checksums_path.display()
+        ));
     }
 
     let contents = fs::read_to_string(&checksums_path)
@@ -73,7 +87,9 @@ pub(crate) fn verify_package_checksums(entrypoint: &Path) -> Result<bool, String
     }
 
     let cache_path = package_dir.join(VERIFICATION_CACHE_FILE);
-    let fingerprint = verification_fingerprint(package_dir, &contents, &verified);
+    let fingerprint = cache
+        .then(|| verification_fingerprint(package_dir, &contents, &verified))
+        .flatten();
     if let Some(fingerprint) = &fingerprint {
         if fs::read_to_string(&cache_path).is_ok_and(|cached| cached.trim() == fingerprint) {
             return Ok(true);

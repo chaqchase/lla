@@ -650,6 +650,11 @@ impl CodeComplexityEstimatorPlugin {
             if let Some(metrics) = metrics {
                 let display = toml::to_string(&metrics).unwrap_or_default();
                 entry.insert_field("complexity_metrics", value::string(&display), display);
+                entry.insert_field(
+                    "cyclomatic_complexity",
+                    value::integer(metrics.cyclomatic_complexity as i64),
+                    metrics.cyclomatic_complexity.to_string(),
+                );
                 let path = std::path::PathBuf::from(&entry.path);
                 if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
                     let language = {

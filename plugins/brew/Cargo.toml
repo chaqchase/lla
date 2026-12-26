@@ -16,12 +16,7 @@ prost = "0.12"
 bytes = "1.5"
 dialoguer = "0.11.0"
 console = "0.15.7"
-chrono = "0.4"
-reqwest = { version = "0.11", default-features = false, features = [
-    "blocking",
-    "json",
-    "rustls-tls",
-] }
+reqwest = { workspace = true, features = ["json"] }
 indicatif = "0.17"
 fuzzy-matcher = "0.3.7"
 

@@ -4,52 +4,43 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 <packaged-plugin-directory>" 1>&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "Usage: $0 <packaged-plugin-directory> [release-cli]" 1>&2
   exit 2
 fi
 
-PACKAGE_DIR="$1"
-if [[ ! -d "$PACKAGE_DIR" ]]; then
-  echo "Plugin package directory not found: $PACKAGE_DIR" 1>&2
-  exit 1
-fi
-
 HOST_TRIPLE=$(rustc -vV | sed -n 's/^host: \(.*\)$/\1/p')
-if [[ "$HOST_TRIPLE" == *windows* ]]; then
-  LLA_BIN="target/debug/lla.exe"
+TEST_ROOT=$(mktemp -d)
+trap 'rm -rf "$TEST_ROOT"' EXIT
+TEST_HOME="$TEST_ROOT/home"
+mkdir "$TEST_HOME"
+PACKAGE_DIR="$TEST_ROOT/plugins"
+python3 scripts/verify_plugin_archives.py "$1" --extract "$PACKAGE_DIR"
+
+if [[ $# -eq 2 ]]; then
+  LLA_BIN="$2"
+  if [[ ! -x "$LLA_BIN" ]]; then
+    echo "Missing or non-executable release binary: $LLA_BIN" >&2
+    exit 1
+  fi
 else
-  LLA_BIN="target/debug/lla"
-fi
-
-expected_count=$(find plugins -mindepth 2 -maxdepth 2 -name Cargo.toml -type f | wc -l | tr -d ' ')
-packaged_count=$(find "$PACKAGE_DIR" -mindepth 2 -maxdepth 2 -name plugin.toml -type f | wc -l | tr -d ' ')
-if [[ "$packaged_count" != "$expected_count" ]]; then
-  echo "Expected $expected_count plugin packages, found $packaged_count in $PACKAGE_DIR" 1>&2
-  exit 1
-fi
-
-for manifest in plugins/*/plugin.toml; do
-  plugin_name=$(basename "$(dirname "$manifest")")
-  packaged_manifest="$PACKAGE_DIR/$plugin_name/plugin.toml"
-  if [[ ! -f "$packaged_manifest" ]]; then
-    echo "Missing packaged manifest for $plugin_name" 1>&2
-    exit 1
+  cargo build --locked -p lla --features wasm-plugins
+  LLA_BIN=target/debug/lla
+  if [[ "$HOST_TRIPLE" == *windows* ]]; then
+    LLA_BIN+=.exe
   fi
-  if ! cmp -s "$manifest" "$packaged_manifest"; then
-    echo "Packaged manifest for $plugin_name differs from the source manifest" 1>&2
-    exit 1
-  fi
-done
+fi
 
 # Package verification runs WASM components with exactly their declared
 # permissions without persisting release-test grants in the archive.
 WASM_FIXTURE_DIR="$PACKAGE_DIR/fixture_wasm"
 WASM_FIXTURE_MANIFEST="sdk/tests/fixtures/wasm_component/plugin.toml"
 WASM_FIXTURE_ARTIFACT="sdk/tests/fixtures/wasm_component/target/wasm32-wasip2/release/fixture_wasm.wasm"
-rustup target add wasm32-wasip2 --toolchain stable >/dev/null
+if ! rustup target list --installed --toolchain stable | grep -Fxq wasm32-wasip2; then
+  rustup target add wasm32-wasip2 --toolchain stable >/dev/null
+fi
 WASM_RUSTC=$(rustup which rustc --toolchain stable)
-RUSTC="$WASM_RUSTC" rustup run stable cargo build --release \
+RUSTC="$WASM_RUSTC" rustup run stable cargo build --release --target-dir sdk/tests/fixtures/wasm_component/target \
   --manifest-path sdk/tests/fixtures/wasm_component/Cargo.toml \
   --target wasm32-wasip2
 mkdir -p "$WASM_FIXTURE_DIR"
@@ -72,9 +63,7 @@ checksums = (
 PY
 
 GRANTS_PATH="$PACKAGE_DIR/plugin-grants.toml"
-REMOVE_GRANTS=false
-if [[ ! -f "$GRANTS_PATH" ]]; then
-  python3 - "$PACKAGE_DIR" "$GRANTS_PATH" <<'PY'
+python3 - "$PACKAGE_DIR" "$GRANTS_PATH" <<'PY'
 import json
 import pathlib
 import sys
@@ -104,19 +93,6 @@ for manifest_path in sorted(package_dir.glob("*/plugin.toml")):
     ])
 grants_path.write_text("\n".join(lines))
 PY
-  REMOVE_GRANTS=true
-fi
-
-cleanup_grants() {
-  rm -rf "$WASM_FIXTURE_DIR"
-  if [[ "$REMOVE_GRANTS" == true ]]; then
-    rm -f "$GRANTS_PATH"
-  fi
-}
-trap cleanup_grants EXIT
-
-cargo build -p lla --features wasm-plugins
-TEST_HOME=$(mktemp -d)
 if [[ "$HOST_TRIPLE" == *windows* ]]; then
   if command -v cygpath >/dev/null 2>&1; then
     TEST_HOME_NATIVE=$(cygpath -w "$TEST_HOME")
@@ -130,12 +106,15 @@ if [[ "$HOST_TRIPLE" == *windows* ]]; then
 else
   export HOME="$TEST_HOME"
 fi
-cleanup_all() {
-  cleanup_grants
-  rm -rf "$TEST_HOME"
-}
-trap cleanup_all EXIT
-
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+expected=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"], end="")')
+version=$("$LLA_BIN" --version)
+version=${version%$'\r'}
+if [[ "$version" != "lla $expected" ]]; then
+  echo "Expected lla $expected, got $version" >&2
+  exit 1
+fi
+echo "Verifying extracted archives with $LLA_BIN ($version)"
 "$LLA_BIN" --plugins-dir "$PACKAGE_DIR" plugin doctor
 
 if [[ -d "$PACKAGE_DIR/file_hash" ]]; then
@@ -156,6 +135,25 @@ assert fields["sha256"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410
 '
 fi
 
+QUERY_FIXTURE="$TEST_HOME/query-fixture"
+mkdir -p "$QUERY_FIXTURE"
+printf 'fn empty() {}\n' > "$QUERY_FIXTURE/empty.rs"
+printf 'if x { while y {} }\n' > "$QUERY_FIXTURE/branches.rs"
+printf 'if y {}\n' > "$QUERY_FIXTURE/alpha.rs"
+printf 'if y {\n    while x {\n        if z {}\n    }\n}\n' > "$QUERY_FIXTURE/another.rs"
+printf 'plain text\n' > "$QUERY_FIXTURE/other.txt"
+for view in --long --grid --table; do
+  "$LLA_BIN" --plugins-dir "$PACKAGE_DIR" --enable-plugin code_complexity \
+    --where 'cyclomatic_complexity >= 1' --where 'cyclomatic_complexity < 10' \
+    --sort cyclomatic_complexity -r "$view" --json "$QUERY_FIXTURE" | python3 -c '
+import json
+import sys
+
+entries = json.load(sys.stdin)
+assert [(e["name"], e["plugin"]["cyclomatic_complexity"]) for e in entries] == [("another.rs", 3), ("branches.rs", 2), ("alpha.rs", 1)]
+assert all(type(e["plugin"]["cyclomatic_complexity"]) is int for e in entries)
+'
+done
 
 WASM_LIST_FIXTURE="$TEST_HOME/wasm-list-fixture"
 mkdir -p "$WASM_LIST_FIXTURE"

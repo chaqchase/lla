@@ -20,8 +20,12 @@ use std::fs;
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod catalog;
 pub(crate) mod grants;
+pub(crate) mod install;
 pub(crate) mod package;
+pub(crate) use catalog::diagnose_packages;
+mod query;
 #[cfg(all(
     feature = "wasm-plugins",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -456,7 +460,11 @@ pub struct PluginManager {
 
 impl PluginManager {
     pub fn new(config: Config) -> Self {
-        let enabled_plugins = HashSet::from_iter(config.enabled_plugins.clone());
+        let enabled_plugins = config
+            .enabled_plugins
+            .iter()
+            .map(|name| config.resolve_plugin_alias(name))
+            .collect();
         PluginManager {
             plugins: HashMap::new(),
             loaded_paths: HashSet::new(),
@@ -547,12 +555,8 @@ impl PluginManager {
                 )));
             }
 
-            // Auto-enable the plugin with a warning
-            eprintln!(
-                "⚠️  Plugin '{}' was disabled. Enabling it now...",
-                plugin_name
-            );
-            self.enable_plugin(plugin_name)?;
+            // Running an action should never change future listings.
+            self.enabled_plugins.insert(plugin_name.to_string());
         }
 
         let manifest = self.manifests.get(plugin_name).ok_or_else(|| {
@@ -839,6 +843,7 @@ impl PluginManager {
     /// Loads a library already known to be an API v3 package (its manifest
     /// declares a v3 range), skipping the legacy symbol scan of the binary.
     fn load_native_v3(&mut self, path: PathBuf) -> Result<()> {
+        catalog::ensure_native_runtime()?;
         if self.loaded_paths.contains(&path) {
             return Ok(());
         }
@@ -1022,6 +1027,9 @@ impl PluginManager {
         // Installation creates the directory when it needs it.
         if !plugin_dir.is_dir() {
             return Ok(());
+        }
+        if plugin_dir == self.config.plugins_dir {
+            install::recover(plugin_dir)?;
         }
 
         let mut paths = fs::read_dir(plugin_dir)?
@@ -1225,6 +1233,10 @@ impl PluginManager {
                                     error
                                 } else if !checksums_verified {
                                     "missing checksums.toml"
+                                } else if catalog::STATIC_MUSL
+                                    && manifest.plugin.runtime == PluginRuntime::Native
+                                {
+                                    catalog::NATIVE_UNAVAILABLE
                                 } else if !runtime_matches {
                                     "manifest/runtime metadata mismatch"
                                 } else {
@@ -1481,17 +1493,15 @@ impl PluginManager {
     }
 
     pub fn print_manifest(&self, plugin_name: &str, permissions_only: bool) -> Result<()> {
-        let manifest = self.manifests.get(plugin_name).ok_or_else(|| {
-            LlaError::Plugin(format!(
-                "Plugin '{}' has no v3 manifest or is not installed",
-                plugin_name
-            ))
-        })?;
+        let manifest = catalog::inspect(&self.config.plugin_search_paths(None), plugin_name)?;
 
         if !permissions_only {
             println!("{} v{}", manifest.plugin.name, manifest.plugin.version);
             println!("  ID: {}", manifest.plugin.id);
             println!("  Runtime: {:?}", manifest.plugin.runtime);
+            if catalog::STATIC_MUSL && manifest.plugin.runtime == PluginRuntime::Native {
+                println!("  {}", catalog::NATIVE_UNAVAILABLE);
+            }
             println!(
                 "  API: {}..={}",
                 manifest.plugin.api_min, manifest.plugin.api_max
@@ -1501,6 +1511,12 @@ impl PluginManager {
             }
             if !manifest.capabilities.formats.is_empty() {
                 println!("  Formats: {}", manifest.capabilities.formats.join(", "));
+            }
+            for action in &manifest.actions {
+                println!("  {} — {}", action.id, action.description);
+                for example in &action.examples {
+                    println!("    {example}");
+                }
             }
             if !manifest.fields.is_empty() {
                 println!(
@@ -1536,7 +1552,9 @@ impl PluginManager {
         println!("  Clipboard: {}", manifest.permissions.clipboard);
         println!("  Open URL: {}", manifest.permissions.open_url);
         if manifest.plugin.runtime == PluginRuntime::Native {
-            println!("  Note: native permissions are declarations; native code is fully trusted.");
+            println!("  Native code is fully trusted. Permissions are declarations only.");
+        } else {
+            println!("  WASM capabilities require explicit grants.");
         }
         Ok(())
     }
@@ -1559,10 +1577,41 @@ impl PluginManager {
         })
     }
 
+    pub fn apply_overrides(&mut self, enable: &[String], disable: &[String]) -> Result<()> {
+        let disabled: HashSet<_> = disable
+            .iter()
+            .map(|n| self.config.resolve_plugin_alias(n))
+            .collect();
+        for requested in enable {
+            let name = self.config.resolve_plugin_alias(requested);
+            if disabled.contains(&name) {
+                continue;
+            }
+            let manifest = self.manifests.values().find(|m| {
+                m.plugin.name == name || m.plugin.id == name
+            }).ok_or_else(|| LlaError::Plugin(format!(
+                "Plugin '{name}' was not loaded. Check 'lla plugin info {name}' or 'lla plugin search {name}'."
+            )))?;
+            self.enabled_plugins.insert(manifest.plugin.name.clone());
+        }
+        for name in disabled {
+            self.enabled_plugins.remove(&name);
+            if let Some(m) = self.manifests.values().find(|m| m.plugin.id == name) {
+                self.enabled_plugins.remove(&m.plugin.name);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset_listing_cache(&mut self) {
+        self.formatted_fields.clear();
+        DECORATION_CACHE.clear();
+    }
+
     pub fn enable_plugin(&mut self, name: &str) -> Result<()> {
         if self.plugins.contains_key(name) {
             self.enabled_plugins.insert(name.to_string());
-            self.config.enable_plugin(name)?;
+            Config::load(&Config::get_config_path())?.enable_plugin(name)?;
             Ok(())
         } else {
             Err(LlaError::Plugin(format!("Plugin '{}' not found", name)))
@@ -1572,7 +1621,7 @@ impl PluginManager {
     pub fn disable_plugin(&mut self, name: &str) -> Result<()> {
         if self.plugins.contains_key(name) {
             self.enabled_plugins.remove(name);
-            self.config.disable_plugin(name)?;
+            Config::load(&Config::get_config_path())?.disable_plugin(name)?;
             Ok(())
         } else {
             Err(LlaError::Plugin(format!("Plugin '{}' not found", name)))
@@ -1902,6 +1951,7 @@ impl PluginManager {
     }
 
     pub fn clean_plugins(&mut self, plugins_dir: &Path) -> Result<()> {
+        let _guard = install::begin_update(plugins_dir)?;
         println!("🔄 Starting plugin cleaning...");
 
         let mut failed_plugins = Vec::new();
@@ -1911,24 +1961,42 @@ impl PluginManager {
             let path = entry.path();
 
             if path.is_dir() {
-                if path.file_name().and_then(|name| name.to_str()) == Some(".quarantine") {
+                if matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some(".quarantine" | ".legacy" | ".lla-transaction")
+                ) {
                     continue;
                 }
                 let manifest_path = path.join(MANIFEST_FILE_NAME);
+                // Removed packages may still have a settings or data directory.
+                if !manifest_path.try_exists()? && !path.join("checksums.toml").try_exists()? {
+                    continue;
+                }
                 println!("📦 Checking v3 plugin package: {:?}", path);
-                let valid = is_regular_directory(&path)
-                    && is_regular_file(&manifest_path)
-                    && PluginManifest::from_path(&manifest_path)
-                        .ok()
-                        .filter(|manifest| manifest.supports_host_api(PLUGIN_API_VERSION))
-                        .and_then(|manifest| {
-                            resolve_manifest_entrypoint(&path, &manifest.plugin.entrypoint)
-                                .map(|entrypoint| (manifest, entrypoint))
-                        })
-                        .is_some_and(|(manifest, entrypoint)| {
-                            package::verify_package_checksums(&entrypoint) == Ok(true)
-                                && self.manifest_matches_runtime(&manifest, &entrypoint)
-                        });
+                let manifest = if is_regular_directory(&path) && is_regular_file(&manifest_path) {
+                    PluginManifest::from_path(&manifest_path).ok()
+                } else {
+                    None
+                };
+                if catalog::STATIC_MUSL
+                    && manifest.as_ref().is_some_and(|m| {
+                        m.plugin.runtime == PluginRuntime::Native
+                            || ensure_wasm_runtime_available(&m.plugin.name).is_err()
+                    })
+                {
+                    println!("Skipping {path:?}. This build cannot verify its runtime.");
+                    continue;
+                }
+                let valid = manifest
+                    .filter(|manifest| manifest.supports_host_api(PLUGIN_API_VERSION))
+                    .and_then(|manifest| {
+                        resolve_manifest_entrypoint(&path, &manifest.plugin.entrypoint)
+                            .map(|entrypoint| (manifest, entrypoint))
+                    })
+                    .is_some_and(|(manifest, entrypoint)| {
+                        package::verify_package_checksums(&entrypoint) == Ok(true)
+                            && self.manifest_matches_runtime(&manifest, &entrypoint)
+                    });
                 if valid {
                     println!("✅ Plugin package is valid: {:?}", path);
                 } else {
@@ -1940,6 +2008,10 @@ impl PluginManager {
 
             if let Some(extension) = path.extension() {
                 if extension == "so" || extension == "dll" || extension == "dylib" {
+                    if catalog::STATIC_MUSL {
+                        println!("Skipping {path:?}. {}", catalog::NATIVE_UNAVAILABLE);
+                        continue;
+                    }
                     println!("📦 Checking plugin: {:?}", path);
 
                     match std::panic::catch_unwind(|| self.validate_plugin(&path)) {
@@ -1961,9 +2033,11 @@ impl PluginManager {
             }
         }
 
-        let quarantine = plugins_dir
-            .join(".quarantine")
-            .join(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
+        let quarantine = plugins_dir.join(".quarantine").join(
+            jiff::ZonedDateTime::now()
+                .strftime("%Y%m%d-%H%M%S")
+                .to_string(),
+        );
         for path in failed_plugins {
             fs::create_dir_all(&quarantine)?;
             let Some(file_name) = path.file_name() else {
@@ -1997,7 +2071,7 @@ impl PluginManager {
     }
 }
 
-fn resolve_manifest_entrypoint(plugin_dir: &Path, entrypoint: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_manifest_entrypoint(plugin_dir: &Path, entrypoint: &str) -> Option<PathBuf> {
     let exact = plugin_dir.join(entrypoint);
     let platform_name = format!(
         "{}{}{}",

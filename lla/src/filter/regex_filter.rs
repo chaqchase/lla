@@ -8,10 +8,11 @@ pub struct RegexFilter {
 }
 
 impl RegexFilter {
-    pub fn new(pattern: String) -> Self {
-        RegexFilter {
-            regex: Regex::new(&pattern).unwrap_or_else(|_| Regex::new(".*").unwrap()),
-        }
+    pub fn new(pattern: String) -> Result<Self> {
+        Ok(Self {
+            regex: Regex::new(&pattern)
+                .map_err(|e| crate::error::LlaError::Filter(e.to_string()))?,
+        })
     }
 }
 

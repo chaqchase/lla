@@ -2,7 +2,7 @@ use super::FileFilter;
 use crate::error::{LlaError, Result};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FilterOperation {
     And,
     Or,

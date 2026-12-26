@@ -1,10 +1,10 @@
 use arboard::Clipboard;
 use base64::Engine as _;
-use chrono::{TimeZone, Utc};
 use colored::Colorize;
 use dialoguer::{MultiSelect, Select};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
+use jiff::Timestamp;
 use lazy_static::lazy_static;
 use lla_plugin_sdk::{interface::proto, value, ActionArguments, DecoratedEntryExt, Plugin};
 use lla_plugin_utils::{
@@ -435,8 +435,11 @@ impl CodeSnippetExtractorPlugin {
     }
 
     fn format_timestamp(&self, timestamp: u64) -> String {
-        if let Some(datetime) = Utc.timestamp_opt(timestamp as i64, 0).single() {
-            datetime.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+        if let Some(datetime) = i64::try_from(timestamp)
+            .ok()
+            .and_then(|s| Timestamp::from_second(s).ok())
+        {
+            datetime.strftime("%Y-%m-%d %H:%M:%S UTC").to_string()
         } else {
             "Invalid timestamp".to_string()
         }

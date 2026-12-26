@@ -2,6 +2,7 @@ use lla_plugin_interface::manifest::{PluginManifest, PluginPermissions};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,10 +65,16 @@ impl GrantStore {
         }
         let source = toml::to_string_pretty(self)
             .map_err(|error| format!("failed to encode grants: {error}"))?;
-        let temporary = path.with_extension("toml.tmp");
-        fs::write(&temporary, source)
-            .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
-        fs::rename(&temporary, path)
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+                .map_err(|error| format!("failed to create grants temporary file: {error}"))?;
+        temporary
+            .write_all(source.as_bytes())
+            .and_then(|_| temporary.as_file().sync_all())
+            .map_err(|error| format!("failed to write grants: {error}"))?;
+        temporary
+            .persist(path)
+            .map(|_| ())
             .map_err(|error| format!("failed to replace {}: {error}", path.display()))
     }
 
@@ -175,5 +182,17 @@ network = ["example.com"]
         store.record(&manifest);
         assert!(store.approves(&manifest));
         assert!(store.expanded_permissions(&manifest).is_empty());
+        let mut narrower = manifest.clone();
+        narrower.permissions.network.clear();
+        store.record(&narrower);
+        let temp = tempfile::tempdir().unwrap();
+        let path = GrantStore::path(temp.path());
+        store.save(&path).unwrap();
+        let recovered = GrantStore::load(&path).unwrap();
+        assert!(!recovered.approves(&manifest));
+        assert_eq!(
+            recovered.expanded_permissions(&manifest),
+            ["network:example.com"]
+        );
     }
 }

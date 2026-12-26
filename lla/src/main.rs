@@ -80,41 +80,23 @@ fn run() -> Result<bool> {
     }
 
     let mut plugin_manager = initialize_plugin_manager(&args, &config)?;
-    if args.command.is_some() || args.directories.len() < 2 {
-        return handle_command(&args, &mut config, &mut plugin_manager, config_error)
-            .map(|_| true)
-            .map_err(|error| with_path(error, &args));
+    if args.command.is_some() {
+        return handle_command(&args, &mut config, &mut plugin_manager, config_error).map(|_| true);
     }
-
-    // Several paths: list each in turn like `ls`, report failures per path and
-    // keep going.
-    let directories = std::mem::take(&mut args.directories);
-    let mut config_error = config_error;
-    let mut all_ok = true;
-    let mut printed_any = false;
-    for directory in directories {
-        let is_dir = std::path::Path::new(&directory).is_dir();
-        args.directory = directory;
-        if is_dir && args.search.is_none() {
-            use std::io::Write;
-            let mut stdout = std::io::stdout().lock();
-            if printed_any {
-                writeln!(stdout)?;
-            }
-            writeln!(stdout, "{}:", args.directory)?;
-        }
-        match handle_command(&args, &mut config, &mut plugin_manager, config_error.take()) {
-            Ok(()) => printed_any = true,
-            Err(LlaError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                return Err(LlaError::Io(e));
-            }
-            Err(error) => {
-                print_error(&with_path(error, &args));
-                all_ok = false;
-            }
-        }
+    if let Some(error) = config_error {
+        eprintln!("Warning: {error}");
     }
-    Ok(all_ok)
+    if !DYNAMIC_PLUGINS_AVAILABLE
+        && (!args.enable_plugin.is_empty()
+            || !args.disable_plugin.is_empty()
+            || !args.search_pipelines.is_empty())
+    {
+        return Err(LlaError::Plugin(DYNAMIC_PLUGINS_UNAVAILABLE.into()));
+    }
+    if args.watch {
+        return commands::watch::run(&args, &config, &mut plugin_manager).map(|_| true);
+    }
+    commands::output::run(&mut args, &config, &mut plugin_manager)
 }
 
 /// Names the path in filesystem errors from a listing, e.g.
@@ -169,25 +151,31 @@ fn initialize_plugin_manager(args: &Args, config: &Config) -> Result<PluginManag
         Some(Command::ListPlugins | Command::Use) => {
             plugin_manager.discover_plugin_paths(&plugin_paths)?;
         }
-        Some(
-            Command::PluginAction(name, _, _)
-            | Command::PluginRun(name, _, _, _)
-            | Command::PluginInfo(name)
-            | Command::PluginPermissions(name),
-        ) => {
+        Some(Command::PluginAction(name, _, _) | Command::PluginRun(name, _, _, _)) => {
             let names = HashSet::from([config.resolve_plugin_alias(name)]);
             plugin_manager.discover_plugin_paths_named(&plugin_paths, &names)?;
         }
         None => {
-            let mut names: HashSet<_> = config.enabled_plugins.iter().cloned().collect();
-            names.extend(args.enable_plugin.iter().cloned());
-            names.extend(args.disable_plugin.iter().cloned());
+            let mut names: HashSet<_> = config
+                .enabled_plugins
+                .iter()
+                .map(|n| config.resolve_plugin_alias(n))
+                .collect();
+            names.extend(
+                args.enable_plugin
+                    .iter()
+                    .map(|n| config.resolve_plugin_alias(n)),
+            );
+            for disabled in &args.disable_plugin {
+                names.remove(&config.resolve_plugin_alias(disabled));
+            }
             names.extend(
                 args.search_pipelines
                     .iter()
-                    .map(|pipeline| pipeline.plugin.clone()),
+                    .map(|pipeline| config.resolve_plugin_alias(&pipeline.plugin)),
             );
             plugin_manager.discover_plugin_paths_named(&plugin_paths, &names)?;
+            plugin_manager.apply_overrides(&args.enable_plugin, &args.disable_plugin)?;
         }
         _ => {}
     }

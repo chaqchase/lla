@@ -1,17 +1,19 @@
 use super::FileFilter;
 use crate::error::Result;
-use glob::Pattern;
+use globset::{Glob, GlobMatcher};
 use std::path::PathBuf;
 
 pub struct GlobFilter {
-    pattern: Pattern,
+    pattern: GlobMatcher,
 }
 
 impl GlobFilter {
-    pub fn new(pattern: String) -> Self {
-        GlobFilter {
-            pattern: Pattern::new(&pattern).unwrap_or_else(|_| Pattern::new("*").unwrap()),
-        }
+    pub fn new(pattern: String) -> Result<Self> {
+        Ok(Self {
+            pattern: Glob::new(&pattern)
+                .map_err(|e| crate::error::LlaError::Filter(e.to_string()))?
+                .compile_matcher(),
+        })
     }
 }
 
@@ -22,7 +24,7 @@ impl FileFilter for GlobFilter {
             .filter(|file| {
                 file.file_name()
                     .and_then(|name| name.to_str())
-                    .map(|name| self.pattern.matches(name))
+                    .map(|name| self.pattern.is_match(name) || self.pattern.is_match(file))
                     .unwrap_or(false)
             })
             .cloned()

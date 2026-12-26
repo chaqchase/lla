@@ -13,10 +13,15 @@ struct JumpStore {
     bookmarks: Vec<PathBuf>,
     #[serde(default)]
     history: Vec<PathBuf>,
+    #[serde(default)]
+    visits: std::collections::HashMap<PathBuf, u64>,
 }
 
 impl JumpStore {
     fn path() -> PathBuf {
+        if let Some(dir) = std::env::var_os("LLA_JUMP_DIR").filter(|dir| !dir.is_empty()) {
+            return PathBuf::from(dir).join("jump.json");
+        }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("lla")
@@ -40,9 +45,11 @@ impl JumpStore {
         }
         let s = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize store: {}", e))?;
-        let mut f = fs::File::create(&p).map_err(|e| format!("Failed to open store: {}", e))?;
-        f.write_all(s.as_bytes())
-            .map_err(|e| format!("Failed to write store: {}", e))
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        tmp.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+        tmp.persist(&p).map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -58,7 +65,7 @@ fn is_excluded(path: &Path, config: &Config) -> bool {
 fn sanitize_list<'a>(list: impl IntoIterator<Item = &'a PathBuf>, config: &Config) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in list {
-        if p.exists() && !is_excluded(p, config) {
+        if p.is_dir() && !is_excluded(p, config) {
             let abs = canonicalize_best_effort(p);
             if !out.iter().any(|q| q == &abs) {
                 out.push(abs);
@@ -89,17 +96,22 @@ pub fn record_visit(dir: &str, config: &Config) {
     }
     // Remove existing entry if present and push front
     store.history.retain(|p| p != &abs);
+    *store.visits.entry(abs.clone()).or_default() += 1;
     store.history.insert(0, abs);
     // Cap history length
     if store.history.len() > 500 {
         store.history.truncate(500);
+        store
+            .visits
+            .retain(|p, _| store.history.contains(p) || store.bookmarks.contains(p));
     }
     let _ = store.save();
 }
 
 pub fn handle_jump(action: &crate::commands::args::JumpAction, config: &Config) -> Result<()> {
     match action {
-        crate::commands::args::JumpAction::Prompt => prompt_and_print(config),
+        crate::commands::args::JumpAction::Prompt => prompt_and_print(config, None),
+        crate::commands::args::JumpAction::Query(q) => prompt_and_print(config, Some(q)),
         crate::commands::args::JumpAction::Add(path) => add_bookmark(path, config),
         crate::commands::args::JumpAction::Remove(path) => remove_bookmark(path),
         crate::commands::args::JumpAction::List => list_entries(config),
@@ -112,7 +124,7 @@ pub fn handle_jump(action: &crate::commands::args::JumpAction, config: &Config) 
 
 fn add_bookmark(path: &str, config: &Config) -> Result<()> {
     let p = Path::new(path);
-    if !p.exists() {
+    if !p.is_dir() {
         return Err(LlaError::Other(format!("Path does not exist: {}", path)));
     }
     if is_excluded(p, config) {
@@ -158,11 +170,12 @@ fn list_entries(config: &Config) -> Result<()> {
 fn clear_history() -> Result<()> {
     let mut store = JumpStore::load();
     store.history.clear();
+    store.visits.clear();
     store.save().map_err(|e| LlaError::Other(e.to_string()))?;
     Ok(())
 }
 
-fn prompt_and_print(config: &Config) -> Result<()> {
+fn prompt_and_print(config: &Config, query: Option<&str>) -> Result<()> {
     let store = JumpStore::load();
     let bookmarks = sanitize_list(&store.bookmarks, config);
     let mut history = sanitize_list(&store.history, config);
@@ -195,6 +208,40 @@ fn prompt_and_print(config: &Config) -> Result<()> {
         ));
     }
 
+    if let Some(query) = query {
+        let query = query.to_lowercase();
+        items.retain(|(_, p)| p.to_string_lossy().to_lowercase().contains(&query));
+        items.sort_by_key(|(_, p)| {
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            (
+                name != query,
+                !bookmarks.contains(p),
+                !name.starts_with(&query),
+                std::cmp::Reverse(store.visits.get(p).copied().unwrap_or(0)),
+                store
+                    .history
+                    .iter()
+                    .position(|h| h == p)
+                    .unwrap_or(usize::MAX),
+            )
+        });
+        if items.is_empty() {
+            return Err(LlaError::Other(
+                "No matching bookmark or recent directory".into(),
+            ));
+        }
+        if items.len() == 1 {
+            println!("{}", items[0].1.display());
+            return Ok(());
+        }
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Err(LlaError::Other("A terminal is required to choose among directories. Use a unique query or lla jump --list".into()));
+    }
     // Interactive selection
     let theme = LlaDialoguerTheme::default();
     let idx = Select::with_theme(&theme)
@@ -259,7 +306,8 @@ fn setup_bash() -> Result<()> {
     let function_content = r#"
 # lla jump function - added by lla jump --setup
 j() {
-    local dir=$(lla jump)
+    local dir
+    dir="$(lla jump "$@")" || return
     if [ -n "$dir" ] && [ -d "$dir" ]; then
         cd "$dir"
     fi
@@ -302,7 +350,8 @@ fn setup_zsh() -> Result<()> {
     let function_content = r#"
 # lla jump function - added by lla jump --setup
 j() {
-    local dir=$(lla jump)
+    local dir
+    dir="$(lla jump "$@")" || return
     if [ -n "$dir" ] && [ -d "$dir" ]; then
         cd "$dir"
     fi
@@ -347,7 +396,7 @@ fn setup_fish() -> Result<()> {
     let function_content = r#"
 # lla jump function - added by lla jump --setup
 function j
-    set dir (lla jump)
+    set dir (lla jump $argv)
     if test -n "$dir" -a -d "$dir"
         cd "$dir"
     end

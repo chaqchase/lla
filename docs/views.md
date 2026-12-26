@@ -151,7 +151,13 @@ lla Cargo.toml -l
 lla src/main.rs --json
 ```
 
+## Watch and review
+
+`lla --changed -t` keeps the parent path of each change. `lla --changed -F` shows patches. `lla --watch -G` refreshes the Git view. Press q to leave watch mode. Use `lla --color always -l | less -R` to keep colors in a pager.
+
 ## Compare files and directories
+
+Directory comparisons normally check paths and sizes. Run `lla diff src backup --exact` to compare equal-sized content as well.
 
 The `diff` command compares two local paths or one path against a Git reference:
 
@@ -176,7 +182,7 @@ dumped to the terminal.
 | `--color auto\|always\|never` | Detect color support (default), force ANSI colors, or disable colors. |
 | `--no-color` | Same as `--color never`. |
 | `--permission-format <format>` | Use `symbolic`, `octal`, `binary`, `verbose`, or `compact`. |
-| `--date-format <format>` | Use a Chrono strftime format for long-view dates. |
+| `--date-format <format>` | Use a strftime format for long-view dates. |
 
 Preview tools such as fzf capture output through a pipe, so listings are
 plain by default. Add `--color always` to the preview command to keep colors.

@@ -1,6 +1,12 @@
 //! `lla scan`: find out what is filling the disk and clean it up.
 
+mod baseline;
 mod clean;
+mod history;
+mod options;
+mod safety;
+pub(crate) use options::{command, ScanOptions};
+pub(crate) use safety::{protect_for_removal, remove_for_explorer};
 mod disk;
 mod dupes;
 pub(crate) mod format;
@@ -21,16 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walk::Progress;
-
-#[derive(Clone, Debug, Default)]
-pub struct ScanOptions {
-    pub path: Option<String>,
-    pub json: bool,
-    pub report: bool,
-    pub top: usize,
-    /// Look for duplicate files after the scan.
-    pub duplicates: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RootPhase {
@@ -60,7 +56,10 @@ impl DupeJob {
     pub fn try_finish(&self) -> Option<Duplicates> {
         match self.rx.try_recv() {
             Ok(found) => Some(found),
-            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Duplicates::default()),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Duplicates {
+                groups: Vec::new(),
+                incomplete: true,
+            }),
             Err(crossbeam_channel::TryRecvError::Empty) => None,
         }
     }
@@ -113,7 +112,12 @@ impl Job {
                 if let Some(candidates) = candidates {
                     let groups = dupes::find(candidates, &dupe_progress);
                     if !dupe_progress.cancelled() {
-                        let _ = dupe_tx.send(Duplicates { groups });
+                        let _ = dupe_tx.send(Duplicates {
+                            groups,
+                            incomplete: dupe_progress
+                                .incomplete
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        });
                     }
                 }
             });
@@ -160,8 +164,38 @@ pub(crate) fn unreadable_hint() -> &'static str {
     }
 }
 
+/// Same measurement and non-overlapping build roots as `lla scan`.
+pub(crate) fn project_sizes(path: &Path) -> (u64, Vec<(PathBuf, u64)>, u64) {
+    fn collect(path: &Path, node: &walk::Node, artifacts: &mut Vec<(PathBuf, u64)>) {
+        if node.tag != 0 {
+            artifacts.push((path.to_owned(), node.size));
+            return;
+        }
+        for child in node.children.iter().filter(|child| child.dir) {
+            collect(&path.join(&*child.name), child, artifacts);
+        }
+    }
+    let tree = walk::scan(path, &Progress::default());
+    let mut artifacts = Vec::new();
+    collect(path, &tree, &mut artifacts);
+    artifacts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (tree.size, artifacts, tree.unreadable)
+}
+
 pub fn run(options: ScanOptions) -> Result<()> {
-    let rules = Rules::detect();
+    if let Some(operation) = &options.operation {
+        return history::manage(operation, options.json);
+    }
+    let mut rules = Rules::detect();
+    safety::configure(&mut rules)?;
+    for path in &options.pins {
+        rules.pins.push(history::absolute(path)?);
+    }
+    let previous = options
+        .compare
+        .as_deref()
+        .map(baseline::Baseline::load)
+        .transpose()?;
     let (targets, custom) = match &options.path {
         Some(path) => {
             let path = Path::new(path);
@@ -182,21 +216,32 @@ pub fn run(options: ScanOptions) -> Result<()> {
 
     let interactive = !options.json
         && !options.report
+        && options.save.is_none()
+        && !options.remember
+        && previous.is_none()
         && std::io::stdout().is_terminal()
         && std::io::stdin().is_terminal();
     if interactive {
-        return tui::run(rules, targets, custom, options.duplicates);
+        return tui::run(
+            rules,
+            targets,
+            custom,
+            options.duplicates,
+            options.quarantine,
+        );
     }
 
     let mut job = Job::start(targets, custom, options.duplicates.then(|| rules.clone()));
     let scan = wait_with_spinner(&job);
     let duplicates = job.take_dupes().map(|dupes| wait_for_dupes(&dupes));
     let report = model::build(&scan, &rules, now());
-    let top = if options.top == 0 { 10 } else { options.top };
+    let top = options.top;
+    let usage = baseline::process(&scan, &report, &options, previous.as_ref())?;
     if options.json {
-        print_json(&scan, &report, duplicates.as_ref(), top)
+        print_json(&scan, &report, duplicates.as_ref(), top, &usage)
     } else {
         print_report(&scan, &report, &rules, duplicates.as_ref(), top);
+        usage.print(top);
         Ok(())
     }
 }
@@ -454,6 +499,57 @@ fn print_report(
         }
     }
 
+    let inactive = report
+        .group(Category::Developer)
+        .items
+        .iter()
+        .filter_map(|item| {
+            if item.protected || !item.stale(report.now) {
+                return None;
+            }
+            scan.inactivity(&item.path, report.now)
+                .map(|reason| (item, reason))
+        })
+        .take(top)
+        .collect::<Vec<_>>();
+    if !inactive.is_empty() {
+        out.push_str("\nPossibly inactive development environments\n");
+        for (item, why) in inactive {
+            out.push_str(&format!(
+                "  {:>9}  {}  {} · {} · {}\n",
+                format::size(item.size),
+                format::tilde(&item.path, home),
+                item.safety.label(),
+                why,
+                item.reason
+            ));
+        }
+    }
+    let protected: Vec<_> = report
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .filter(|item| item.protected && !item.loose)
+        .collect();
+    if !protected.is_empty() {
+        out.push_str("\nProtected\n");
+        for item in protected.iter().take(top) {
+            out.push_str(&format!(
+                "  {:>9}  {}  {}{}\n",
+                format::size(item.size),
+                format::tilde(&item.path, home),
+                item.reason,
+                scan.rebuild_hint(&item.path)
+                    .map_or_else(String::new, |hint| format!(" · {hint}"))
+            ));
+        }
+    }
+    if duplicates.is_none() {
+        out.push_str("\nDuplicate verification disabled.\n");
+    }
+    if duplicates.is_some_and(|d| d.incomplete) {
+        out.push_str("\nDuplicate verification incomplete.\n");
+    }
     if let Some(duplicates) = duplicates.filter(|found| !found.groups.is_empty()) {
         out.push_str(&format!(
             "\n{}  {}\n",
@@ -521,6 +617,7 @@ fn print_json(
     report: &Report,
     duplicates: Option<&Duplicates>,
     top: usize,
+    usage: &baseline::Results,
 ) -> Result<()> {
     use serde_json::json;
     let categories: Vec<_> = report
@@ -533,14 +630,25 @@ fn print_json(
                 .iter()
                 .take(top)
                 .map(|item| {
+                    let inactivity = if !item.protected
+                        && category == Category::Developer
+                        && item.stale(report.now)
+                    {
+                        scan.inactivity(&item.path, report.now)
+                    } else {
+                        None
+                    };
                     json!({
-                        "path": item.path,
+                        "path": item.path.to_string_lossy(),
                         "bytes": item.size,
                         "files": item.files,
                         "modified": item.newest,
                         "safety": item.safety.key(),
                         "reason": item.reason,
+                        "rebuild":scan.rebuild_hint(&item.path),
                         "stale": item.stale(report.now),
+                        "possibly_inactive": inactivity.is_some(),
+                        "inactivity_reason": inactivity,
                         "protected": item.protected,
                         "loose_files": item.loose,
                         "label": item.label,
@@ -565,12 +673,13 @@ fn print_json(
             "used": volume.used(),
             "free": volume.free,
         })),
-        "roots": scan.roots.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "roots": scan.roots.iter().map(|(path, _)| path.to_string_lossy()).collect::<Vec<_>>(),
         "scanned_bytes": scan.scanned_bytes(),
         "files": scan.files(),
         "unreadable_folders": scan.unreadable(),
         "elapsed_ms": scan.elapsed.as_millis() as u64,
         "safe_bytes": report.safe_total(),
+        "duplicate_verification": match duplicates {None=>"disabled",Some(d) if d.incomplete=>"incomplete",Some(_)=>"complete"},
         "categories": categories,
     });
     if let Some(duplicates) = duplicates {
@@ -582,10 +691,15 @@ fn print_json(
                 json!({
                     "bytes": group.size,
                     "wasted_bytes": group.wasted(),
-                    "paths": group.paths,
+                    "paths": group.paths.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),
                 })
             })
             .collect();
+    }
+    if let (Some(out), serde_json::Value::Object(extra)) =
+        (value.as_object_mut(), serde_json::to_value(usage)?)
+    {
+        out.extend(extra);
     }
     let text =
         serde_json::to_string_pretty(&value).map_err(|error| LlaError::Other(error.to_string()))?;

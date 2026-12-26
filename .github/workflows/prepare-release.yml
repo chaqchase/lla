@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Target version, with or without the v prefix (for example v0.5.5)
+        description: Stable X.Y.Z or opt-in preview X.Y.Z-preview.N (optional v prefix)
         required: true
       changelog:
         description: Optional fallback markdown if CHANGELOG.md has no [Unreleased] section
@@ -14,9 +14,13 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
 jobs:
   prepare:
-    name: Open Release Prep PR
+    name: Prepare Version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,30 +51,40 @@ jobs:
           cargo metadata --format-version 1 >/dev/null
 
       - name: Validate prepared release
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
-          VERSION="${VERSION#v}"
+          VERSION="${RELEASE_VERSION#v}"
           source .github/scripts/release_helpers.sh
           validate_release_versions "$VERSION"
           validate_changelog_section "$VERSION"
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Create pull request
-        uses: peter-evans/create-pull-request@v5
+      - name: Create isolated preview branch
+        if: contains(inputs.version, '-preview.')
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .github/scripts/release_helpers.sh
+          tag="v$(workspace_version)"
+          [[ "$(release_channel "$tag")" == preview ]]
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -u
+          git commit -m "chore: prepare preview $tag"
+          git push --force-with-lease="refs/heads/preview/$tag:" origin "HEAD:refs/heads/preview/$tag"
+          echo "Review preview/$tag at $(git rev-parse HEAD) before running Release." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create stable release pull request
+        if: ${{ !contains(inputs.version, '-preview.') }}
+        uses: peter-evans/create-pull-request@v7
         with:
           commit-message: "chore: prepare release ${{ startsWith(inputs.version, 'v') && inputs.version || format('v{0}', inputs.version) }}"
           title: "chore: prepare release ${{ startsWith(inputs.version, 'v') && inputs.version || format('v{0}', inputs.version) }}"
           body: |
-            This PR prepares the release by updating:
-
-            - workspace and package versions
-            - internal crate dependency versions
-            - plugin crate versions
-            - Cargo.lock
-            - CHANGELOG.md
-
-            After this PR merges, create and push the matching tag to start the release workflow.
+            Updates the workspace, plugins, lockfile and changelog.
+            Merge after approval to tag and publish the stable release.
           branch: "prepare-release-${{ startsWith(inputs.version, 'v') && inputs.version || format('v{0}', inputs.version) }}"
           delete-branch: true
           labels: |

@@ -3,8 +3,8 @@ use crate::{
     model::{CleanupPlan, OperationKind, PlanAction, ScanReport, ScannedEntry},
     scanner::relative_to,
 };
-use chrono::Utc;
 use glob::Pattern;
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -52,7 +52,7 @@ pub fn build_plan(
 
     CleanupPlan {
         id,
-        created_at: Utc::now().to_rfc3339(),
+        created_at: Timestamp::now().to_string(),
         root: report.root.clone(),
         profile: profile_name.to_string(),
         actions,
@@ -192,7 +192,10 @@ fn plan_cleanup(
                 continue;
             }
 
-            quarantine.add(entry, "empty directory".to_string(), None);
+            // The report may be shallow or exclude hidden/ignored children.
+            if actually_empty(&entry.path) {
+                quarantine.add(entry, "empty directory".to_string(), None);
+            }
         }
     }
 }
@@ -328,7 +331,7 @@ pub fn category_for(
 }
 
 pub fn unique_target(target: &Path, reserved_targets: &mut HashSet<PathBuf>) -> PathBuf {
-    if !target.exists() && !reserved_targets.contains(target) {
+    if target.symlink_metadata().is_err() && !reserved_targets.contains(target) {
         reserved_targets.insert(target.to_path_buf());
         return target.to_path_buf();
     }
@@ -346,7 +349,7 @@ pub fn unique_target(target: &Path, reserved_targets: &mut HashSet<PathBuf>) -> 
             None => format!("{} ({})", stem, index),
         };
         let candidate = parent.join(file_name);
-        if !candidate.exists() && !reserved_targets.contains(&candidate) {
+        if candidate.symlink_metadata().is_err() && !reserved_targets.contains(&candidate) {
             reserved_targets.insert(candidate.clone());
             return candidate;
         }
@@ -435,6 +438,11 @@ fn duplicate_groups<'a>(
         .collect()
 }
 
+pub fn actually_empty(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 pub fn file_hash(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
@@ -479,7 +487,11 @@ fn contains_planned_move(dir: &Path, moving_sources: &HashSet<PathBuf>) -> bool 
 }
 
 pub fn make_id(prefix: &str) -> String {
-    format!("{}-{}", prefix, Utc::now().format("%Y%m%d%H%M%S%3f"))
+    format!(
+        "{}-{}",
+        prefix,
+        Timestamp::now().strftime("%Y%m%d%H%M%S%3f")
+    )
 }
 
 #[cfg(test)]
@@ -607,6 +619,29 @@ mod tests {
         assert!(!plan.actions.iter().any(|action| {
             action.kind == OperationKind::Quarantine && action.source == images_dir
         }));
+    }
+
+    #[test]
+    fn incomplete_scans_cannot_quarantine_populated_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("src");
+        std::fs::create_dir(&dir).unwrap();
+        let report = ScanReport {
+            root: temp.path().to_path_buf(),
+            ignored: 1,
+            entries: vec![dir_entry(&dir)],
+        };
+        let config = FolderCleanerConfig::default();
+        let plan = build_plan(&report, &config, "project", &config.profiles["project"]);
+        assert_eq!(plan.actions.len(), 1);
+        std::fs::write(dir.join(".secret"), "keep").unwrap();
+        assert!(
+            build_plan(&report, &config, "project", &config.profiles["project"])
+                .actions
+                .is_empty()
+        );
+        assert!(crate::executor::execute_plan_inner(&plan, None, false).is_err());
+        assert_eq!(std::fs::read(dir.join(".secret")).unwrap(), b"keep");
     }
 
     #[test]
