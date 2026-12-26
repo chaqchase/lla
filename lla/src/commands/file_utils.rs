@@ -736,9 +736,10 @@ fn add_requested_metadata_columns(
     columns
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{symlink, MetadataExt};
 
     fn args_with_include_dirs() -> Args {
@@ -877,6 +878,7 @@ mod tests {
         assert_eq!(calculate_dir_size(root.path()).unwrap(), 18);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dereferenced_symlink_keeps_link_identity_and_uses_target_metadata() {
         let directory = tempfile::tempdir().unwrap();

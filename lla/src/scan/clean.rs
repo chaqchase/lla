@@ -305,6 +305,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
         }
+        #[cfg(windows)]
+        {
+            let file = dir.join("file");
+            let mut permissions = fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&file, permissions).unwrap();
+            assert!(fs::metadata(&file).unwrap().permissions().readonly());
+        }
         execute(
             &Target {
                 path: root.path().join("mod"),

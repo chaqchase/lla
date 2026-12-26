@@ -81,6 +81,8 @@ jobs:
     name: Test Suite
     runs-on: ${{ matrix.os }}
     strategy:
+      # Capture platform-specific failures in one release run.
+      fail-fast: ${{ !inputs.source_sha }}
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
         rust: [stable]
@@ -254,11 +256,7 @@ jobs:
 
       - name: Install pinned Zig build tools
         if: runner.os == 'Linux'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install "ziglang==$ZIG_VERSION"
-          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked
+        run: bash .github/scripts/install_zig.sh "${{ matrix.target }}"
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -267,8 +265,6 @@ jobs:
 
       - name: Build release (Unix)
         if: runner.os != 'Windows'
-        env:
-          RUSTUP_TOOLCHAIN: stable
         run: |
           if [[ "${{ matrix.libc }}" == "musl" ]]; then
             cargo zigbuild --locked --release --target "${{ matrix.target }}" -p lla --features wasm-plugins

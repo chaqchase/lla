@@ -205,11 +205,7 @@ jobs:
 
       - name: Install pinned Zig build tools
         if: runner.os == 'Linux'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install "ziglang==$ZIG_VERSION"
-          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked
+        run: bash .github/scripts/install_zig.sh "${{ matrix.target }}"
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -367,11 +363,7 @@ jobs:
 
       - name: Install pinned Zig build tools
         if: runner.os == 'Linux'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install "ziglang==$ZIG_VERSION"
-          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked
+        run: bash .github/scripts/install_zig.sh "${{ matrix.target }}"
 
       - name: Build plugin archives
         shell: bash
