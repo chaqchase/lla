@@ -17,7 +17,8 @@ mod walk;
 
 use crate::error::{LlaError, Result};
 use crate::theme::palette::{self, Tone};
-use colored::{Color, Colorize};
+use crate::theme::report as ui;
+use colored::Colorize;
 use dupes::Duplicates;
 use model::{Report, Scan};
 use parking_lot::Mutex;
@@ -232,8 +233,11 @@ pub fn run(options: ScanOptions) -> Result<()> {
     }
 
     let mut job = Job::start(targets, custom, options.duplicates.then(|| rules.clone()));
-    let scan = wait_with_spinner(&job);
-    let duplicates = job.take_dupes().map(|dupes| wait_for_dupes(&dupes));
+    let progress = !options.json && std::io::stderr().is_terminal();
+    let scan = wait_with_spinner(&job, progress);
+    let duplicates = job
+        .take_dupes()
+        .map(|dupes| wait_for_dupes(&dupes, progress));
     let report = model::build(&scan, &rules, now());
     let top = options.top;
     let usage = baseline::process(&scan, &report, &options, previous.as_ref())?;
@@ -259,8 +263,8 @@ pub(crate) fn dupe_progress(progress: &dupes::Progress) -> Option<String> {
     })
 }
 
-fn wait_for_dupes(job: &DupeJob) -> Duplicates {
-    let spinner = std::io::stderr().is_terminal().then(|| {
+fn wait_for_dupes(job: &DupeJob, progress: bool) -> Duplicates {
+    let spinner = progress.then(|| {
         let bar = indicatif::ProgressBar::new_spinner();
         bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
         bar.enable_steady_tick(Duration::from_millis(80));
@@ -274,9 +278,10 @@ fn wait_for_dupes(job: &DupeJob) -> Duplicates {
             return found;
         }
         if let Some(bar) = &spinner {
+            let label = ui::label("Checking duplicates");
             bar.set_message(match dupe_progress(&job.progress) {
-                Some(done) => format!("Checking duplicates · {done}"),
-                None => "Checking duplicates".to_string(),
+                Some(done) => format!("{label} · {}", ui::text(done)),
+                None => label.to_string(),
             });
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -297,8 +302,8 @@ fn simplify(path: PathBuf) -> PathBuf {
     path
 }
 
-fn wait_with_spinner(job: &Job) -> Scan {
-    let spinner = std::io::stderr().is_terminal().then(|| {
+fn wait_with_spinner(job: &Job, progress: bool) -> Scan {
+    let spinner = progress.then(|| {
         let bar = indicatif::ProgressBar::new_spinner();
         bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
         bar.enable_steady_tick(Duration::from_millis(80));
@@ -321,9 +326,10 @@ fn wait_with_spinner(job: &Job) -> Scan {
                 .bytes
                 .load(std::sync::atomic::Ordering::Relaxed);
             bar.set_message(format!(
-                "Scanning · {} files · {}",
-                format::count(files),
-                format::size(bytes)
+                "{} · {} files · {}",
+                ui::label("Scanning"),
+                ui::text(format::count(files)),
+                ui::highlight(format::size(bytes))
             ));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -355,10 +361,6 @@ pub(crate) fn category_tone(category: Category) -> Tone {
     tones[category.index()]
 }
 
-fn category_color(category: Category) -> Color {
-    category_tone(category).colored()
-}
-
 fn scope_label(scan: &Scan, home: Option<&Path>) -> String {
     scan.roots
         .iter()
@@ -375,49 +377,40 @@ fn print_report(
     top: usize,
 ) {
     let home = rules.home.as_deref();
-    let mut out = String::new();
-    let mut title = format!(
-        "{}  {}",
-        "lla scan".bold(),
-        scope_label(scan, home).dimmed()
-    );
+    let mut title = vec![ui::heading("lla scan"), ui::path(scope_label(scan, home))];
     if let Some(volume) = &scan.volume {
         if !volume.label.is_empty() {
-            title.push_str(&format!("{}", format!("  ·  {}", volume.label).dimmed()));
+            title.push(ui::muted(format::visible_text(&volume.label)));
         }
     }
-    out.push_str(&title);
-    out.push('\n');
-
+    let mut lines = vec![ui::row(0, &title)];
     let total = scan
         .volume
         .as_ref()
         .map_or(scan.scanned_bytes(), |volume| volume.total);
     if let Some(volume) = &scan.volume {
-        let line = [
-            format::size(volume.used()).bold().to_string(),
-            format!("used of {}", format::size(volume.total))
-                .dimmed()
-                .to_string(),
-            "·".dimmed().to_string(),
-            format::size(volume.free).bold().to_string(),
-            "free".dimmed().to_string(),
-            "·".dimmed().to_string(),
-            format::percent(volume.used(), volume.total)
-                .bold()
-                .to_string(),
-            "full".dimmed().to_string(),
-        ]
-        .join(" ");
-        out.push_str(&line);
-        out.push('\n');
+        lines.push(ui::row(
+            2,
+            &[
+                ui::text(format!(
+                    "{} used of {}",
+                    format::size(volume.used()),
+                    format::size(volume.total)
+                )),
+                ui::highlight(format!("{} free", format::size(volume.free))),
+                ui::muted(format!(
+                    "{} full",
+                    format::percent(volume.used(), volume.total)
+                )),
+            ],
+        ));
     }
-    out.push('\n');
 
-    // One bar for the whole disk, split by category.
+    // Keep the bar and its legend inside the terminal, even with wide paths above.
     let order = report.ordered();
-    let cells = 64usize;
-    let mut bar = String::new();
+    let width = ui::width();
+    let cells = width.saturating_sub(2).min(64);
+    let mut bar = String::from("  ");
     let mut filled = 0usize;
     let mut running = 0u64;
     for category in &order {
@@ -432,35 +425,53 @@ fn print_report(
             bar.push_str(
                 &"█"
                     .repeat(end - filled)
-                    .color(category_color(*category))
+                    .color(category_tone(*category).colored())
                     .to_string(),
             );
             filled = end;
         }
     }
-    bar.push_str(&"·".repeat(cells - filled).dimmed().to_string());
-    out.push_str(&format!("{bar}\n\n"));
+    bar.push_str(&ui::muted("·".repeat(cells - filled)).to_string());
+    lines.push(bar);
+    if !order.is_empty() {
+        lines.push(String::new());
+    }
 
     for category in &order {
         let group = report.group(*category);
-        let mut line = format!(
-            "  {} {:<16} {:>9}  {:>4}",
-            "■".color(category_color(*category)),
-            scan.label(*category),
-            format::size(group.size),
-            format::percent(group.size, total),
-        );
+        let mut fields = vec![
+            "■".color(category_tone(*category).colored()),
+            ui::label(format!("{:<16}", scan.label(*category))),
+            ui::text(format!("{:>9}", format::size(group.size))),
+            ui::muted(format!("{:>4}", format::percent(group.size, total))),
+        ];
         if group.safe > 0 {
-            line.push_str(&format!(
-                "   {} {}",
-                format::size(group.safe).green(),
-                "safe to clean".dimmed()
-            ));
+            fields.push(ui::success(format!(
+                "{} safe to clean",
+                format::size(group.safe)
+            )));
         }
-        out.push_str(&line);
-        out.push('\n');
+        lines.push(ui::row(2, &fields));
     }
 
+    let item_row = |bytes, path: &Path, detail: String| {
+        let mut fields = vec![
+            ui::highlight(format!("{:>9}", format::size(bytes))),
+            ui::path(format::tilde(path, home)),
+        ];
+        // Wrap long explanations while keeping paths copyable.
+        let room = width.saturating_sub(4);
+        if format::width(&detail) <= room {
+            fields.push(ui::muted(detail));
+            ui::row(2, &fields)
+        } else {
+            let mut line = ui::row(2, &fields);
+            for part in ui::wrap(&detail, room) {
+                line.push_str(&format!("\n    {}", ui::muted(part)));
+            }
+            line
+        }
+    };
     let mut safe: Vec<(&rules::Category, &model::Item)> = Vec::new();
     let mut stale: Vec<(&rules::Category, &model::Item)> = Vec::new();
     for category in &Category::ALL {
@@ -475,26 +486,27 @@ fn print_report(
             }
         }
     }
-    for (title, list, color) in [
-        ("Safe to clean", &mut safe, Color::Green),
-        ("Untouched for 3+ months", &mut stale, Color::Yellow),
+    for (title, list, is_safe) in [
+        ("Safe to clean", &mut safe, true),
+        ("Untouched for 3+ months", &mut stale, false),
     ] {
         if list.is_empty() {
             continue;
         }
         list.sort_by_key(|(_, item)| std::cmp::Reverse(item.size));
-        let sum: u64 = list.iter().map(|(_, item)| item.size).sum();
-        out.push_str(&format!(
-            "\n{}  {}\n",
-            title.bold(),
-            format::size(sum).color(color)
-        ));
+        let amount = format::size(list.iter().map(|(_, item)| item.size).sum());
+        let amount = if is_safe {
+            ui::success(amount)
+        } else {
+            ui::warning(amount)
+        };
+        lines.push(String::new());
+        lines.push(ui::row(0, &[ui::heading(title), amount]));
         for (category, item) in list.iter().take(top) {
-            out.push_str(&format!(
-                "  {:>9}  {}  {}\n",
-                format::size(item.size),
-                format::tilde(&item.path, home),
-                format!("{} · {}", scan.label(**category), item.reason).dimmed()
+            lines.push(item_row(
+                item.size,
+                &item.path,
+                format!("{} · {}", scan.label(**category), item.reason),
             ));
         }
     }
@@ -513,15 +525,15 @@ fn print_report(
         .take(top)
         .collect::<Vec<_>>();
     if !inactive.is_empty() {
-        out.push_str("\nPossibly inactive development environments\n");
+        lines.push(String::new());
+        for part in ui::wrap("Possibly inactive development environments", width) {
+            lines.push(ui::heading(part).to_string());
+        }
         for (item, why) in inactive {
-            out.push_str(&format!(
-                "  {:>9}  {}  {} · {} · {}\n",
-                format::size(item.size),
-                format::tilde(&item.path, home),
-                item.safety.label(),
-                why,
-                item.reason
+            lines.push(item_row(
+                item.size,
+                &item.path,
+                format!("{} · {} · {}", item.safety.label(), why, item.reason),
             ));
         }
     }
@@ -532,84 +544,87 @@ fn print_report(
         .filter(|item| item.protected && !item.loose)
         .collect();
     if !protected.is_empty() {
-        out.push_str("\nProtected\n");
+        lines.push(String::new());
+        lines.push(ui::heading("Protected").to_string());
         for item in protected.iter().take(top) {
-            out.push_str(&format!(
-                "  {:>9}  {}  {}{}\n",
-                format::size(item.size),
-                format::tilde(&item.path, home),
-                item.reason,
-                scan.rebuild_hint(&item.path)
-                    .map_or_else(String::new, |hint| format!(" · {hint}"))
-            ));
+            let detail = scan.rebuild_hint(&item.path).map_or_else(
+                || item.reason.to_string(),
+                |hint| format!("{} · {hint}", item.reason),
+            );
+            lines.push(item_row(item.size, &item.path, detail));
         }
     }
-    if duplicates.is_none() {
-        out.push_str("\nDuplicate verification disabled.\n");
-    }
-    if duplicates.is_some_and(|d| d.incomplete) {
-        out.push_str("\nDuplicate verification incomplete.\n");
+
+    match duplicates {
+        None => lines.push(ui::muted("Duplicate verification disabled.").to_string()),
+        Some(d) if d.incomplete => {
+            lines.push(ui::warning("Duplicate verification incomplete.").to_string())
+        }
+        _ => {}
     }
     if let Some(duplicates) = duplicates.filter(|found| !found.groups.is_empty()) {
-        out.push_str(&format!(
-            "\n{}  {}\n",
-            "Duplicates".bold(),
-            format!("{} in extra copies", format::size(duplicates.wasted())).yellow()
+        lines.push(String::new());
+        lines.push(ui::row(
+            0,
+            &[
+                ui::heading("Duplicates"),
+                ui::warning(format!(
+                    "{} in extra copies",
+                    format::size(duplicates.wasted())
+                )),
+            ],
         ));
         for group in duplicates.groups.iter().take(top) {
-            out.push_str(&format!(
-                "  {:>9}  {}  {}\n",
-                format::size(group.wasted()),
-                format::tilde(&group.paths[0], home),
+            lines.push(item_row(
+                group.wasted(),
+                &group.paths[0],
                 format!(
                     "{} copies of {}",
                     group.paths.len(),
                     format::size(group.size)
-                )
-                .dimmed()
+                ),
             ));
             const SHOWN: usize = 4;
             for copy in group.paths.iter().skip(1).take(SHOWN) {
-                out.push_str(&format!(
-                    "  {:>9}  {}\n",
-                    "",
-                    format::tilde(copy, home).dimmed()
-                ));
+                lines.push(format!("    {}", ui::path(format::tilde(copy, home))));
             }
             if group.paths.len() > SHOWN + 1 {
-                out.push_str(&format!(
-                    "  {:>9}  {}\n",
-                    "",
-                    format!("and {} more", group.paths.len() - SHOWN - 1).dimmed()
+                lines.push(format!(
+                    "    {}",
+                    ui::muted(format!("and {} more", group.paths.len() - SHOWN - 1))
                 ));
             }
         }
     }
 
-    out.push('\n');
+    lines.push(String::new());
     let unreadable = scan.unreadable();
     if unreadable > 0 {
-        out.push_str(&format!(
-            "{}\n",
-            format!(
-                "{} folders could not be read; {} to include them.",
-                format::count(unreadable),
-                unreadable_hint()
-            )
-            .yellow()
-        ));
+        let message = format!(
+            "{} folders could not be read. To include them, {}.",
+            format::count(unreadable),
+            unreadable_hint()
+        );
+        for line in ui::wrap(&message, width) {
+            lines.push(ui::warning(line).to_string());
+        }
     }
-    out.push_str(&format!(
-        "{}\n",
-        format!(
-            "Scanned {} files ({}) in {:.1}s. Run lla scan in a terminal to clean up interactively.",
-            format::count(scan.files()),
-            format::size(scan.scanned_bytes()),
-            scan.elapsed.as_secs_f64()
-        )
-        .dimmed()
-    ));
-    print!("{out}");
+    let summary = format!(
+        "Scanned {} files ({}) in {:.1}s.",
+        format::count(scan.files()),
+        format::size(scan.scanned_bytes()),
+        scan.elapsed.as_secs_f64()
+    );
+    for line in ui::wrap(&summary, width) {
+        lines.push(ui::label(line).to_string());
+    }
+    for line in ui::wrap(
+        "Run lla scan in a terminal to clean up interactively.",
+        width,
+    ) {
+        lines.push(ui::muted(line).to_string());
+    }
+    println!("{}", lines.join("\n"));
 }
 
 fn print_json(

@@ -1,6 +1,8 @@
 //! Offline discovery reads trusted inventory data, never plugin code.
 use crate::config::Config;
 use crate::error::Result;
+use crate::scan::format::width;
+use crate::theme::report;
 use lla_plugin_interface::manifest::{PluginManifest, PluginRuntime};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -149,7 +151,12 @@ mod installed {
                         found.insert(m.plugin.name.clone(), (m, true));
                     }
                 }
-                Err(e) => eprintln!("Ignoring {}: {e}", dir.display()),
+                Err(e) => eprintln!(
+                    "{} {}: {}",
+                    report::warning("Ignoring"),
+                    report::path(crate::scan::format::visible(&dir)),
+                    report::plain(&e.to_string())
+                ),
             }
         }
     }
@@ -213,6 +220,36 @@ fn availability(manifest: &PluginManifest, installed: bool) -> &'static str {
     }
 }
 
+pub(super) fn api(manifest: &PluginManifest) -> String {
+    let p = &manifest.plugin;
+    if p.api_min == p.api_max {
+        p.api_min.to_string()
+    } else {
+        format!("{}–{}", p.api_min, p.api_max)
+    }
+}
+
+// Keep short labels with their values. Long lists of capabilities or
+// permissions continue on indented lines without hiding any of the scopes.
+pub(super) fn attribute(key: &str, value: impl std::fmt::Display) {
+    let label = report::label(format!("{key}:"));
+    let value = report::plain(&value.to_string());
+    if 4 + width(key) + width(&value) <= report::width() {
+        println!("  {label} {}", report::text(value));
+    } else {
+        println!("  {label}");
+        for line in report::wrap(&value, report::width().saturating_sub(4)) {
+            println!("    {}", report::text(line));
+        }
+    }
+}
+
+pub(super) fn description(value: &str) {
+    for line in report::wrap(&report::plain(value), report::width().saturating_sub(2)) {
+        println!("  {}", report::text(line));
+    }
+}
+
 /// A missing search term means display field descriptors only.
 pub(crate) fn display(dirs: &[PathBuf], term: Option<&str>, config: &Config) -> Result<()> {
     let mut found = BTreeMap::new();
@@ -224,26 +261,63 @@ pub(crate) fn display(dirs: &[PathBuf], term: Option<&str>, config: &Config) -> 
     #[cfg(not(feature = "dynamic-plugins"))]
     let _ = dirs;
     let mut matches = 0;
+    let field_width = if term.is_none() {
+        println!("{}", report::heading("Plugin fields"));
+        // Allow for the indent, gaps, type, flags and availability columns.
+        let fixed = 2 + 3 * 2 + 9 + 14 + "[not installed]".len();
+        found
+            .iter()
+            .flat_map(|(name, (manifest, _))| {
+                manifest
+                    .fields
+                    .iter()
+                    .map(move |f| width(name) + 1 + width(&f.name))
+            })
+            .max()
+            .unwrap_or(0)
+            .min(report::width().saturating_sub(fixed))
+    } else {
+        0
+    };
     for (name, (manifest, installed)) in found {
         let state = if !installed {
-            "not installed"
+            report::muted("[not installed]")
         } else if config
             .enabled_plugins
             .iter()
             .any(|enabled| config.resolve_plugin_alias(enabled) == name)
         {
-            "installed, enabled"
+            report::success("[installed, enabled]")
         } else {
-            "installed, disabled"
+            report::label("[installed, disabled]")
         };
         let Some(term) = term else {
             for f in &manifest.fields {
+                let full = report::plain(&format!("{name}.{}", f.name));
+                let padding = " ".repeat(field_width.saturating_sub(width(&full)));
+                let flags = match (f.filterable, f.sortable) {
+                    (true, true) => "--where --sort",
+                    (true, false) => "--where",
+                    (false, true) => "--sort",
+                    (false, false) => "display only",
+                };
+                let kind = format!("{:?}", f.field_type);
+                let padded = width(&full) <= field_width && state.len() <= "[not installed]".len();
                 println!(
-                    "{name}.{}  {:?}  {}{}  [{state}]",
-                    f.name,
-                    f.field_type,
-                    if f.filterable { "--where " } else { "" },
-                    if f.sortable { "--sort" } else { "" }
+                    "{}",
+                    report::row(
+                        2,
+                        &[
+                            report::highlight(format!("{full}{padding}")),
+                            report::label(if padded { format!("{kind:<9}") } else { kind }),
+                            report::text(if padded {
+                                format!("{flags:<14}")
+                            } else {
+                                flags.to_owned()
+                            }),
+                            state.clone()
+                        ]
+                    )
                 );
             }
             continue;
@@ -264,15 +338,29 @@ pub(crate) fn display(dirs: &[PathBuf], term: Option<&str>, config: &Config) -> 
         {
             continue;
         }
+        if matches > 0 {
+            println!();
+        }
         matches += 1;
         println!(
-            "{name} v{}  [{state}]  {}  API {}–{}",
-            p.version,
-            availability(&manifest, installed),
-            p.api_min,
-            p.api_max
+            "{}",
+            report::row(
+                0,
+                &[
+                    report::heading(report::plain(&format!("{name} v{}", p.version))),
+                    state,
+                ]
+            )
         );
-        println!("  {}", p.description);
+        description(&p.description);
+        attribute(
+            "Runtime",
+            format!(
+                "{} · API {}",
+                availability(&manifest, installed),
+                api(&manifest)
+            ),
+        );
         let permissions = &manifest.permissions;
         let mut scopes = permissions.filesystem.clone();
         scopes.extend(
@@ -290,13 +378,13 @@ pub(crate) fn display(dirs: &[PathBuf], term: Option<&str>, config: &Config) -> 
                 scopes.push(permission.into());
             }
         }
-        println!(
-            "  Declared permissions: {}",
+        attribute(
+            "Declared permissions",
             if scopes.is_empty() {
-                "none".into()
+                "none".to_string()
             } else {
                 scopes.join(", ")
-            }
+            },
         );
         if STATIC_MUSL && p.runtime == PluginRuntime::Native {
             continue;
@@ -307,14 +395,14 @@ pub(crate) fn display(dirs: &[PathBuf], term: Option<&str>, config: &Config) -> 
             .find(|a| a.id.to_lowercase().contains(&query))
             .and_then(|a| a.examples.first())
             .or_else(|| manifest.actions.iter().flat_map(|a| &a.examples).next());
-        if let Some(example) = example {
-            println!("  {example}");
-        } else {
-            println!("  lla --enable-plugin {name}");
-        }
+        let fallback = format!("lla --enable-plugin {name}");
+        println!(
+            "  {}",
+            report::highlight(report::plain(example.unwrap_or(&fallback)))
+        );
     }
     if matches == 0 && term.is_some() {
-        println!("No matching plugins.");
+        println!("{}", report::muted("No matching plugins."));
     }
     Ok(())
 }

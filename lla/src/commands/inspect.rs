@@ -46,10 +46,3 @@ fn available(program: &str) -> Option<PathBuf> {
     }
     std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| check(dir.join(program)))
 }
-
-// Keep user-controlled names and manifest values on one terminal line.
-fn display(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '�' } else { c })
-        .collect()
-}

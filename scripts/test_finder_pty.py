@@ -25,12 +25,12 @@ def control_terminal():
 
 
 class Picker:
-    def __init__(self, binary, env, root, *args):
+    def __init__(self, binary, env, root, *args, auto_color=False):
         self.master, self.slave = pty.openpty()
         resize(self.slave, 134)
         self.before = termios.tcgetattr(self.master)
         self.process = subprocess.Popen(
-            [binary, "--no-color", *args, "."],
+            [binary, *([] if auto_color else ["--no-color"]), *args, "."],
             cwd=root,
             env=env,
             stdin=self.slave,
@@ -39,6 +39,7 @@ class Picker:
             preexec_fn=control_terminal,
         )
         self.screen = b""
+        self.raw_screen = b""
 
     def wait_for(self, text):
         end = time.monotonic() + 8
@@ -46,7 +47,8 @@ class Picker:
         while time.monotonic() < end:
             if select.select([self.master], [], [], 0.1)[0]:
                 data.extend(os.read(self.master, 65536))
-                self.screen = ANSI.sub(b"", bytes(data))
+                self.raw_screen = bytes(data)
+                self.screen = ANSI.sub(b"", self.raw_screen)
                 if text in self.screen:
                     return
             elif self.process.poll() is not None:
@@ -122,6 +124,16 @@ def check(binary, temp):
     burst.mkdir()
     (burst / "alpha.txt").write_text("initial selection\n")
     (burst / "zulu.txt").write_text("target preview\n")
+    # The UI has a controlling terminal even though the chosen path goes to a pipe.
+    terminal_env = {k: v for k, v in env.items() if k not in ("CLICOLOR", "CLICOLOR_FORCE", "NO_COLOR")}
+    for mono in (False, True):
+        settings = dict(terminal_env, NO_COLOR="1") if mono else terminal_env
+        with Picker(binary, settings, burst, "-F", auto_color=True) as app:
+            app.wait_for(b"initial selection")
+            has_color = re.search(rb"\x1b\[[0-9;]*(?:3[0-9]|9[0-7])(?:;[0-9;]*)?m", app.raw_screen)
+            assert bool(has_color) != mono, (mono, app.raw_screen[:500])
+            app.finish(b"\r", b"./alpha.txt\n")
+    print("PASS terminal palette and NO_COLOR with an undecorated piped selection")
     with Picker(binary, env, burst, "-F") as app:
         # The preview confirms alpha is selected. Send the entire query and
         # Enter in one write, without waiting for an intermediate redraw.

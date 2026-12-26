@@ -1,5 +1,6 @@
 //! Portable metadata inventories. Paths from a saved file are comparison keys only.
 use crate::error::{LlaError, Result};
+use crate::theme::report;
 use clap::{App, Arg, ArgMatches};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -224,6 +225,18 @@ fn compare(a: &Inventory, b: &Inventory) -> BTreeMap<String, &'static str> {
     rows
 }
 
+fn print_skipped(scope: &str, inventory: &Inventory) {
+    if !inventory.complete {
+        println!(
+            "\n{}",
+            report::warning(format!("{scope} · {} skipped", inventory.skipped.len()))
+        );
+        for entry in &inventory.skipped {
+            println!("  {}", report::text(report::plain(entry)));
+        }
+    }
+}
+
 pub fn run(action: &Action) -> Result<()> {
     match action {
         Action::Save {
@@ -263,10 +276,34 @@ pub fn run(action: &Action) -> Result<()> {
                 )
             } else {
                 println!(
-                    "Saved {} entries in {} (inventory only, no file contents)",
-                    inv.entries.len(),
-                    output.display()
-                )
+                    "{}",
+                    report::heading(if inv.complete {
+                        "Snapshot saved"
+                    } else {
+                        "Partial snapshot saved"
+                    })
+                );
+                println!("{}", report::path_field("Output", output.display()));
+                println!("{}", report::path_field("Directory", inv.root.display()));
+                println!("{}", report::field("Entries", inv.entries.len()));
+                println!(
+                    "{}",
+                    report::field(
+                        "Inventory",
+                        if *hash {
+                            "Metadata and SHA-256 hashes"
+                        } else {
+                            "Metadata only"
+                        }
+                    )
+                );
+                println!(
+                    "{}",
+                    report::field_with("Recovery", "No file contents are stored.", |s| {
+                        report::muted(s)
+                    })
+                );
+                print_skipped("Incomplete inventory", &inv);
             }
             if !inv.complete {
                 return Err(LlaError::Other(format!(
@@ -296,23 +333,58 @@ pub fn run(action: &Action) -> Result<()> {
                 )
             } else {
                 super::diff::print_comparison(
-                    &a.root.display().to_string(),
-                    &b.root.display().to_string(),
+                    &before.display().to_string(),
+                    &after.display().to_string(),
                 );
-                println!(
-                    "{}",
-                    if checked {
-                        "File contents checked by hash"
-                    } else {
-                        "Metadata comparison only. Equal-sized contents are unverified."
-                    }
-                );
+                if a.root == b.root {
+                    println!("{}", report::path_field("Directory", a.root.display()));
+                } else {
+                    println!("{}", report::path_field("Original root", a.root.display()));
+                    println!("{}", report::path_field("Current root", b.root.display()));
+                }
+                if checked {
+                    println!(
+                        "{}",
+                        report::field("Checks", "File contents checked by hash")
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        report::field_with(
+                            "Checks",
+                            "Metadata comparison only. Equal-sized contents are unverified.",
+                            |s| report::warning(s),
+                        )
+                    );
+                }
+                if !rows.is_empty() {
+                    println!(
+                        "\n{}",
+                        report::heading(format!("Paths to review · {}", rows.len()))
+                    );
+                }
                 for (name, status) in &rows {
-                    println!("{status:<16} {name}")
+                    let label = match *status {
+                        "added" => report::success("Added         "),
+                        "removed" => report::danger("Removed       "),
+                        "type or target" => report::warning("Type or target"),
+                        "content" => report::warning("Content       "),
+                        "metadata" => report::highlight("Metadata      "),
+                        _ => report::warning("Unknown       "),
+                    };
+                    println!(
+                        "{}",
+                        report::row(2, &[label, report::path(report::plain(name))])
+                    );
                 }
                 if rows.is_empty() && complete {
-                    println!("No changes detected within the compared scope.")
+                    println!(
+                        "  {}",
+                        report::success("No changes detected within the compared scope.")
+                    );
                 }
+                print_skipped("Before", &a);
+                print_skipped("After", &b);
             }
             if !complete {
                 return Err(LlaError::Other(

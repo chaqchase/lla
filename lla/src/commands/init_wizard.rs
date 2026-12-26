@@ -1,11 +1,9 @@
 use crate::config::{validate_long_date_format, Config};
 use crate::error::Result;
 use crate::theme;
-use colored::*;
+use crate::theme::report;
 use dialoguer::{Confirm, Input, MultiSelect, Select};
 use lla_plugin_interface::manifest::PluginManifest;
-use lla_plugin_utils::ui::components::LlaDialoguerTheme;
-use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,11 +24,9 @@ pub fn run_wizard() -> Result<()> {
             Err(err) => {
                 println!(
                     "{}",
-                    format!(
-                        "⚠ Failed to load existing config ({}). Falling back to defaults.",
-                        err
-                    )
-                    .yellow()
+                    report::warning(format!(
+                        "⚠ Failed to load existing config ({err}). Falling back to defaults."
+                    ))
                 );
                 (Config::default(), true)
             }
@@ -41,7 +37,7 @@ pub fn run_wizard() -> Result<()> {
 
     print_wizard_banner(existed_already, &config_path);
 
-    let ui_theme = LlaDialoguerTheme::default();
+    let ui_theme = report::dialog();
     const TOTAL_STEPS: usize = 5;
     let mut step = 1;
 
@@ -376,71 +372,81 @@ pub fn run_wizard() -> Result<()> {
 
     println!(
         "\n{} {}",
-        "✓ Configuration saved to".green(),
-        config_path.display()
+        report::success("✓ Configuration saved to"),
+        report::path(config_path.display())
     );
     if existed_already {
-        println!("  (Updated existing configuration)");
+        println!("  {}", report::muted("Updated existing configuration"));
     }
 
     let long_columns_preview = long_columns.join(", ");
     let plugin_dir_display = format!("{}", config.plugins_dir.display());
-    let recursive_guard_display =
-        format_optional_limit(config.listers.recursive.max_entries, "entries");
+    let recursive_guard_display = report::limit(config.listers.recursive.max_entries, "entries");
     let plugins_display = config.enabled_plugins.join(", ");
 
-    println!("\n{}", "✨ Wizard complete! Here's what we saved:".bold());
-    println!(
-        "{}",
-        "────────────────────────────────────────────".bright_black()
+    println!("\n{}", report::heading("Saved settings"));
+    report::setting("Theme", report::highlight(report::plain(&selected_theme)));
+    report::setting(
+        "Default view",
+        report::text(report::plain(&default_format_label)),
     );
-    print_summary_row("Theme", selected_theme.as_str().cyan());
-    print_summary_row("Default view", default_format_label.as_str().green());
-    print_summary_row("Permissions", permission_label.as_str().green());
-    print_summary_row("Icons", format_toggle(show_icons, "enabled", "disabled"));
-    print_summary_row("Sort order", default_sort_label.as_str().cyan());
-    print_summary_row(
+    report::setting(
+        "Permissions",
+        report::text(report::plain(&permission_label)),
+    );
+    report::setting("Icons", report::toggle(show_icons, "enabled", "disabled"));
+    report::setting(
+        "Sort order",
+        report::highlight(report::plain(&default_sort_label)),
+    );
+    report::setting(
         "Include dirs",
-        format_toggle(include_dirs, "include", "files only"),
+        report::toggle(include_dirs, "include", "files only"),
     );
-    print_summary_row(
-        "Depth limit",
-        format_optional_limit(default_depth, "levels"),
-    );
-    print_summary_row("Dirs first", format_toggle(dirs_first, "yes", "no"));
-    print_summary_row(
+    report::setting("Depth limit", report::limit(default_depth, "levels"));
+    report::setting("Dirs first", report::toggle(dirs_first, "yes", "no"));
+    report::setting(
         "Sort casing",
-        format_toggle(sort_case_sensitive, "case sensitive", "ignore case"),
+        report::toggle(sort_case_sensitive, "case sensitive", "ignore case"),
     );
-    print_summary_row(
+    report::setting(
         "Natural sort",
-        format_toggle(natural_sort, "natural", "lexical"),
+        report::toggle(natural_sort, "natural", "lexical"),
     );
-    print_summary_row(
+    report::setting(
         "Filter casing",
-        format_toggle(filter_case_sensitive, "case sensitive", "ignore case"),
+        report::toggle(filter_case_sensitive, "case sensitive", "ignore case"),
     );
-    print_summary_row(
+    report::setting(
         "Hide dotfiles",
-        format_toggle(hide_dotfiles, "hidden", "show"),
+        report::toggle(hide_dotfiles, "hidden", "show"),
     );
-    print_summary_row(
+    report::setting(
         "Gitignore filter",
-        format_toggle(respect_gitignore, "respect .gitignore", "show all files"),
+        report::toggle(respect_gitignore, "respect .gitignore", "show all files"),
     );
-    print_summary_row("Long view columns", long_columns_preview.as_str().purple());
-    print_summary_row("Plugin dir", plugin_dir_display.as_str().yellow());
-    print_summary_row("Recursive guard", recursive_guard_display);
+    report::setting(
+        "Long view columns",
+        report::highlight(report::plain(&long_columns_preview)),
+    );
+    report::setting(
+        "Plugin dir",
+        report::path(report::plain(&plugin_dir_display)),
+    );
+    report::setting("Recursive guard", recursive_guard_display);
     if config.enabled_plugins.is_empty() {
-        print_summary_row("Plugins", "(none enabled)".bright_black());
+        report::setting("Plugins", report::muted("(none enabled)"));
     } else {
-        print_summary_row("Plugins", plugins_display.as_str().magenta());
+        report::setting(
+            "Plugins",
+            report::highlight(report::plain(&plugins_display)),
+        );
     }
 
     println!(
-        "Next steps: try `{}` or `{}` to tweak things further.",
-        "lla config show-effective".cyan(),
-        "lla config diff --default".cyan()
+        "\n{}\n{}",
+        report::muted("Show all settings with `lla config show-effective`."),
+        report::muted("Compare defaults with `lla config diff --default`.")
     );
     Ok(())
 }
@@ -497,65 +503,28 @@ fn canonical_plugin_name(filename: &str) -> Option<String> {
 }
 
 fn print_wizard_banner(existed_already: bool, config_path: &Path) {
-    println!(
-        "\n{}",
-        "╔════════════════════════════════════════════════╗".bright_black()
+    println!("{}", report::heading("Set up lla"));
+    report::setting(
+        if existed_already {
+            "Editing"
+        } else {
+            "Config file"
+        },
+        report::path(config_path.display()),
     );
     println!(
         "{}",
-        "║        ✨  lla interactive setup wizard  ✨    ║"
-            .cyan()
-            .bold()
-    );
-    println!(
-        "{}",
-        "╚════════════════════════════════════════════════╝".bright_black()
-    );
-    if existed_already {
-        println!(
-            "{} {}",
-            "Editing config:".bright_black(),
-            format!("{}", config_path.display()).cyan()
-        );
-    } else {
-        println!(
-            "{} {}",
-            "Target config:".bright_black(),
-            format!("{}", config_path.display()).cyan()
-        );
-    }
-    println!(
-        "{}",
-        "Tip: Press space to toggle selections, Enter to accept.".bright_black()
+        report::muted("Press Space to toggle selections and Enter to accept.")
     );
 }
 
 fn print_section_header(step: usize, total: usize, title: &str, subtitle: &str) {
     println!(
-        "\n{} {}",
-        format!("▸ Step {}/{}", step, total).bold().magenta(),
-        title.bold()
+        "\n{}  {}",
+        report::highlight(format!("Step {step}/{total}")),
+        report::heading(title)
     );
-    println!("{}", subtitle.bright_black());
-}
-
-fn format_toggle(value: bool, on_label: &str, off_label: &str) -> String {
-    if value {
-        on_label.green().bold().to_string()
-    } else {
-        off_label.bright_black().to_string()
-    }
-}
-
-fn format_optional_limit(value: Option<usize>, noun: &str) -> String {
-    match value {
-        Some(v) => format!("{} {}", v.to_string().bold(), noun),
-        None => "no limit".bright_black().to_string(),
-    }
-}
-
-fn print_summary_row(label: &str, value: impl Display) {
-    println!("  {:<18} {}", label, value);
+    println!("{}", report::muted(subtitle));
 }
 
 fn expand_tilde_path(input: &str) -> PathBuf {

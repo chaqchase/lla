@@ -1,4 +1,5 @@
-use super::{available, display};
+use super::available;
+use crate::theme::report;
 use crate::{
     config::{find_profile_file, Config},
     error::{LlaError, Result},
@@ -40,7 +41,7 @@ fn check(
         id,
         state,
         feature,
-        detail: display(&detail.into()),
+        detail: report::plain(&detail.into()),
         repair: (state != Pass).then_some(repair),
     }
 }
@@ -447,22 +448,83 @@ pub fn doctor(config: &Config, json: bool, error: Option<&LlaError>) -> Result<(
             serde_json::to_string_pretty(&serde_json::json!({"checks":checks}))?
         );
     } else {
-        for item in checks {
-            let label = match item.state {
-                Pass => "pass",
-                Warning => "warning",
-                Failure => "failure",
+        print_checks(&checks);
+    }
+    Ok(())
+}
+
+fn print_checks(checks: &[Check]) {
+    let count = |state| checks.iter().filter(|item| item.state == state).count();
+    let totals = |state, word: &str| {
+        let n = count(state);
+        format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+    };
+    println!("{}", report::heading("Diagnostics"));
+    let mut summary = vec![report::success(format!("{} passed", count(Pass)))];
+    if count(Warning) > 0 {
+        summary.push(report::warning(totals(Warning, "warning")));
+    }
+    if count(Failure) > 0 {
+        summary.push(report::danger(totals(Failure, "failure")));
+    }
+    println!("{}", report::row(2, &summary));
+
+    let width = report::width();
+    let home =
+        dirs::home_dir().map(|dir| format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR));
+    for state in [Failure, Warning, Pass] {
+        let mut group = checks.iter().filter(|item| item.state == state).peekable();
+        if group.peek().is_none() {
+            continue;
+        }
+        let title = match state {
+            Failure => report::danger("Failed checks"),
+            Warning => report::warning("Warnings"),
+            Pass => report::heading("Passed checks"),
+        };
+        println!("\n{title}");
+        for item in group {
+            let marker = match state {
+                Pass => report::success("✓"),
+                Warning => report::warning("!"),
+                Failure => report::danger("✗"),
             };
-            println!(
-                "{label:7}  {} · {} · {}",
-                item.id, item.feature, item.detail
-            );
+            let compact = width < 64;
+            let indent = if compact { 5 } else { 26 };
+            let mut detail = item.detail.clone();
+            if let Some(home) = &home {
+                detail = detail.replace(home, "~/");
+            }
+            if matches!(item.id, "config.limits" | "platform.plugins") {
+                detail = detail.replace(" true", " on").replace(" false", " off");
+            }
+            let detail = report::wrap(&detail, width.saturating_sub(indent));
+            let pad = " ".repeat(indent);
+            let name = report::label(item.feature);
+            if compact {
+                println!("  {marker}  {name}");
+            } else {
+                print!("  {marker}  {name:<19}  ");
+            }
+            for (i, line) in detail.iter().enumerate() {
+                let space = if compact || i > 0 { &pad } else { "" };
+                println!("{space}{}", report::text(line));
+            }
             if let Some(repair) = item.repair {
-                println!("         {repair}")
+                for (i, line) in report::wrap(repair, width.saturating_sub(8))
+                    .iter()
+                    .enumerate()
+                {
+                    let prefix = if i == 0 { "›" } else { " " };
+                    println!(
+                        "     {}  {}",
+                        report::muted(prefix),
+                        report::highlight(line)
+                    );
+                }
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,12 +1,11 @@
 pub mod palette;
+pub mod report;
 
 use crate::config::Config;
 use crate::error::{LlaError, Result};
-use crate::utils::color::ColorState;
 use colored::Color;
 use colored::*;
 use dialoguer::Select;
-use lla_plugin_utils::ui::components::LlaDialoguerTheme;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -337,7 +336,6 @@ pub fn str_to_color(color_str: &str) -> Color {
 
 pub fn load_theme(name: &str) -> Option<Theme> {
     if name == "none" {
-        set_no_color(true);
         return Some(Theme::default());
     }
 
@@ -469,14 +467,18 @@ fn pattern_matches(pattern: &str, filename: &str) -> bool {
 
 pub fn select_theme(config: &mut Config) -> Result<()> {
     if !std::io::stdout().is_terminal() {
-        println!("Available themes:");
+        println!("{}", report::heading("Available themes"));
         for theme in list_themes()? {
             let current = if theme == config.theme {
                 " (current)"
             } else {
                 ""
             };
-            println!("{}{}", theme, current);
+            println!(
+                "  {}{}",
+                report::text(report::plain(&theme)),
+                report::success(current)
+            );
         }
         return Ok(());
     }
@@ -488,19 +490,19 @@ pub fn select_theme(config: &mut Config) -> Result<()> {
         .iter()
         .map(|name| {
             if name == &config.theme {
-                format!("{} {}", name.cyan(), "(current)".bright_black())
+                format!("{} {}", report::highlight(name), report::muted("(current)"))
             } else {
                 name.to_string()
             }
         })
         .collect();
 
-    let theme = LlaDialoguerTheme::default();
+    let theme = report::dialog();
 
-    println!("\n{}", "Theme Manager".cyan().bold());
+    println!("\n{}", report::heading("Theme manager"));
     println!(
         "{}\n",
-        "Arrow keys to navigate, Enter to select".bright_black()
+        report::muted("Arrow keys to navigate, Enter to select")
     );
 
     let selection = Select::with_theme(&theme)
@@ -512,13 +514,13 @@ pub fn select_theme(config: &mut Config) -> Result<()> {
     let selected_theme = &themes[selection];
     if selected_theme != &config.theme {
         Config::load(&Config::get_config_path())?.set_value("theme", selected_theme)?;
-        println!("✓ {} theme activated", selected_theme.green());
+        println!("✓ {} theme activated", report::success(selected_theme));
     }
 
     Ok(())
 }
 
-pub fn pull_themes(color_state: &ColorState) -> Result<()> {
+pub fn pull_themes() -> Result<()> {
     let config_dir = dirs::home_dir()
         .ok_or_else(|| LlaError::Other("Could not find home directory".into()))?
         .join(".config")
@@ -527,11 +529,7 @@ pub fn pull_themes(color_state: &ColorState) -> Result<()> {
 
     fs::create_dir_all(&themes_dir)?;
     let temp_dir = tempfile::tempdir()?;
-    if color_state.is_enabled() {
-        println!("{}", "Pulling themes from repository...".cyan());
-    } else {
-        println!("Pulling themes from repository...");
-    }
+    println!("{}", report::highlight("Pulling themes from repository..."));
 
     let status = Command::new("git")
         .args(["clone", "--depth=1", "https://github.com/chaqchase/lla.git"])
@@ -551,27 +549,21 @@ pub fn pull_themes(color_state: &ColorState) -> Result<()> {
                 let file_name = theme_file_name(&path)?;
                 let dest_path = themes_dir.join(file_name);
                 fs::copy(&path, &dest_path)?;
-                if color_state.is_enabled() {
-                    println!("✓ Installed theme: {}", file_name.to_string_lossy().green());
-                } else {
-                    println!("✓ Installed theme: {}", file_name.to_string_lossy());
-                }
+                println!(
+                    "✓ Installed theme: {}",
+                    report::success(report::plain(&file_name.to_string_lossy()))
+                );
             }
         }
     }
 
-    if color_state.is_enabled() {
-        println!("\n{}", "Themes installed successfully!".green());
-        println!("Use {} to select a theme", "lla theme".cyan());
-    } else {
-        println!("\nThemes installed successfully!");
-        println!("Use 'lla theme' to select a theme");
-    }
+    println!("\n{}", report::success("Themes installed successfully!"));
+    println!("Use {} to select a theme", report::highlight("lla theme"));
 
     Ok(())
 }
 
-pub fn install_themes(path: &str, color_state: &ColorState) -> Result<()> {
+pub fn install_themes(path: &str) -> Result<()> {
     let config_dir = dirs::home_dir()
         .ok_or_else(|| LlaError::Other("Could not find home directory".into()))?
         .join(".config")
@@ -596,11 +588,10 @@ pub fn install_themes(path: &str, color_state: &ColorState) -> Result<()> {
             let file_name = theme_file_name(path)?;
             let dest_path = themes_dir.join(file_name);
             fs::copy(path, &dest_path)?;
-            if color_state.is_enabled() {
-                println!("✓ Installed theme: {}", file_name.to_string_lossy().green());
-            } else {
-                println!("✓ Installed theme: {}", file_name.to_string_lossy());
-            }
+            println!(
+                "✓ Installed theme: {}",
+                report::success(report::plain(&file_name.to_string_lossy()))
+            );
             installed_count += 1;
         } else {
             return Err(LlaError::Other(
@@ -615,33 +606,23 @@ pub fn install_themes(path: &str, color_state: &ColorState) -> Result<()> {
                 let file_name = theme_file_name(&path)?;
                 let dest_path = themes_dir.join(file_name);
                 fs::copy(&path, &dest_path)?;
-                if color_state.is_enabled() {
-                    println!("✓ Installed theme: {}", file_name.to_string_lossy().green());
-                } else {
-                    println!("✓ Installed theme: {}", file_name.to_string_lossy());
-                }
+                println!(
+                    "✓ Installed theme: {}",
+                    report::success(report::plain(&file_name.to_string_lossy()))
+                );
                 installed_count += 1;
             }
         }
     }
 
     if installed_count > 0 {
-        if color_state.is_enabled() {
-            println!(
-                "\n{}",
-                format!("{} theme(s) installed successfully!", installed_count).green()
-            );
-            println!("Use {} to select a theme", "lla theme".cyan());
-        } else {
-            println!("\n{} theme(s) installed successfully!", installed_count);
-            println!("Use 'lla theme' to select a theme");
-        }
+        println!(
+            "\n{}",
+            report::success(format!("Installed {installed_count} theme(s)"))
+        );
+        println!("Use {} to select a theme", report::highlight("lla theme"));
     } else {
-        if color_state.is_enabled() {
-            println!("{}", "No themes were installed".yellow());
-        } else {
-            println!("No themes were installed");
-        }
+        println!("{}", report::warning("No themes were installed"));
     }
 
     Ok(())
@@ -658,23 +639,23 @@ pub fn preview_theme(theme_name: &str) -> Result<()> {
     println!();
     println!(
         "{} {}",
-        "Theme preview:".cyan().bold(),
-        theme.name.as_str().bold()
+        report::heading("Theme preview"),
+        report::label(report::plain(&theme.name))
     );
     if let Some(author) = &theme.author {
-        println!("Author : {}", author);
+        println!("{}", report::field("Author", author));
     }
     if let Some(desc) = &theme.description {
-        println!("Notes  : {}", desc);
+        println!("{}", report::field("Notes", desc));
     }
 
-    println!("\n{}", "Core palette".bright_black());
+    println!("\n{}", report::heading("Core palette"));
     render_palette(&theme);
 
-    println!("\n{}", "Sample directory listing".bright_black());
+    println!("\n{}", report::heading("Sample directory listing"));
     render_directory_sample(&theme);
 
-    println!("\n{}", "Sample search output".bright_black());
+    println!("\n{}", report::heading("Sample search output"));
     render_search_sample(&theme);
     println!();
     Ok(())
@@ -770,13 +751,13 @@ fn render_directory_sample(theme: &Theme) {
         },
     ];
 
-    println!("{}", "Default view (lla)".bright_black());
+    println!("{}", report::muted("Default view (lla)"));
     for entry in &entries {
         let name = format_name(entry.icon, entry.name, entry.kind, theme);
         println!("  {}", name);
     }
 
-    println!("\n{}", "Long view (lla -l)".bright_black());
+    println!("\n{}", report::muted("Long view (lla -l)"));
     let max_size_len = entries
         .iter()
         .map(|e| e.size.len())
@@ -840,7 +821,7 @@ fn render_search_sample(theme: &Theme) {
     let highlighted = highlight_match(line, "theme", &theme.colors.executable);
     let caret = paint("^^^^", &theme.colors.permission_exec).bold();
 
-    println!("{}", "rg --search \"theme\"".bright_black());
+    println!("{}", report::muted("lla --search \"theme\""));
     println!("{}:{} {}", path, line_no, highlighted);
     println!("         {}", caret);
     println!(

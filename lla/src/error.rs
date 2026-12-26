@@ -1,4 +1,3 @@
-use colored::*;
 use std::fmt;
 use std::io;
 
@@ -16,9 +15,9 @@ impl fmt::Display for ConfigErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigErrorKind::InvalidFormat(msg) => write!(f, "{}", msg),
-            ConfigErrorKind::InvalidValue(field, msg) => write!(f, "{}: {}", field.bold(), msg),
-            ConfigErrorKind::MissingField(field) => write!(f, "missing field: {}", field.bold()),
-            ConfigErrorKind::InvalidPath(path) => write!(f, "invalid path: {}", path.bold()),
+            ConfigErrorKind::InvalidValue(field, msg) => write!(f, "{}: {}", field, msg),
+            ConfigErrorKind::MissingField(field) => write!(f, "missing field: {}", field),
+            ConfigErrorKind::InvalidPath(path) => write!(f, "invalid path: {}", path),
             ConfigErrorKind::ValidationError(msg) => write!(f, "{}", msg),
         }
     }

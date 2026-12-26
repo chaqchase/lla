@@ -1,6 +1,8 @@
 //! Share Git status and comparisons across roots for a single invocation or watch frame.
 use crate::error::{LlaError, Result};
 use crate::formatter::git::{GitFormatter, RepoStatus};
+use crate::theme::report;
+use colored::ColoredString;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -17,6 +19,49 @@ pub struct Change {
 impl Change {
     pub fn label(&self) -> &str {
         self.comparison.as_deref().unwrap_or(&self.xy)
+    }
+}
+
+/// Porcelain codes belong in the machine formats. Explain both sides of a
+/// staged change in normal listings, including later edits in the worktree.
+pub(crate) fn status_label(code: &str, width: usize) -> ColoredString {
+    fn kind(c: char) -> &'static str {
+        match c {
+            'A' => "Added",
+            'D' => "Deleted",
+            'R' => "Renamed",
+            'C' => "Copied",
+            'T' => "Type changed",
+            'M' => "Modified",
+            '?' => "Untracked",
+            '!' => "Ignored",
+            _ => "Changed",
+        }
+    }
+    if matches!(code, "AA" | "DD" | "AU" | "UA" | "DU" | "UD" | "UU" | "U") {
+        let name = format!("Conflict ({code})");
+        return report::danger(format!("{name:<width$}"));
+    }
+    let mut chars = code.chars();
+    let index = chars.next().unwrap_or('.');
+    let worktree = chars.next().unwrap_or('.');
+    let name = match (index, worktree) {
+        // --since returns a single status, optionally with rename similarity.
+        ('R' | 'C', '0'..='9') => format!("{} ({}%)", kind(index), report::plain(&code[1..])),
+        _ if code.len() == 1 || matches!(code, "??" | "!!") => kind(index).into(),
+        ('.', w) => kind(w).into(),
+        (i, '.') => format!("{} (staged)", kind(i)),
+        (i, w) => format!("{} (staged) + {}", kind(i), kind(w).to_lowercase()),
+    };
+    let name = format!("{name:<width$}");
+    if code.contains('D') {
+        report::danger(name)
+    } else if code.starts_with(['A', 'C']) {
+        report::success(name)
+    } else if code.starts_with(['R', '?']) {
+        report::highlight(name)
+    } else {
+        report::warning(name)
     }
 }
 #[derive(Default)]
@@ -298,4 +343,23 @@ pub fn preview(root: &Path, path: &Path, since: Option<&str>) -> (String, Option
             .collect(),
         line,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_explain_staging_conflicts_and_git_reference_scores() {
+        for (code, label) in [
+            ("M.", "Modified (staged)"),
+            (".M", "Modified"),
+            ("AM", "Added (staged) + modified"),
+            ("??", "Untracked"),
+            ("UU", "Conflict (UU)"),
+            ("R100", "Renamed (100%)"),
+        ] {
+            assert_eq!(&*status_label(code, 0), label);
+        }
+    }
 }

@@ -49,7 +49,7 @@ struct Palette {
 
 impl Palette {
     fn detect() -> Self {
-        let mono = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let mono = !crate::theme::report::enabled();
         let colorterm = std::env::var("COLORTERM").unwrap_or_default();
         let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
         let truecolor = colorterm.contains("truecolor")

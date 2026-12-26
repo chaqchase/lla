@@ -1,5 +1,6 @@
 //! Read declared dependencies and toolchains without interpreting build files.
-use super::{available, display};
+use super::available;
+use crate::theme::report;
 use crate::{error::Result, formatter::git::GitFormatter, scan};
 use lla_plugin_utils::project::{ecosystems, lockfiles, nearest};
 use serde::Serialize;
@@ -326,68 +327,124 @@ pub fn project(path: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&info)?);
         return Ok(());
     }
-    let mut lines = vec![format!(
-        "{}  {}",
-        info.root.display(),
-        scan::format::size(info.bytes)
-    )];
-    if info.ecosystems.is_empty() {
-        lines.push("No supported project manifest found".into())
-    }
-    for language in info.ecosystems {
-        lines.push(format!(
-            "{} · {} dependency declarations · lockfile {}",
-            language.name,
-            language
-                .dependencies
-                .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
-            language.lock_state
-        ));
-        if let Some(dir) = language.workspace {
-            lines.push(format!("  Workspace  {}", dir.display()))
-        }
-        for lock in language.lockfiles {
-            lines.push(format!("  {}", lock.display()))
-        }
-        lines.push(format!(
-            "  {} · declared {} · {}",
-            language.tool,
-            language.declared.as_deref().unwrap_or("unknown"),
-            language.available.map_or_else(
-                || "missing from PATH".to_owned(),
-                |path| path.display().to_string()
-            )
-        ));
-    }
+    println!("{}", report::heading("Project"));
+    println!("{}", report::path_field("Root", info.root.display()));
+    println!(
+        "{}",
+        report::field_with("Disk usage", scan::format::size(info.bytes), |v| {
+            report::highlight(v)
+        })
+    );
     let git = info.git;
-    lines.push(format!(
-        "Git · {} · {}",
-        git.branch.as_deref().unwrap_or("branch unknown"),
-        git.state
-    ));
+    let branch = git.branch.map_or_else(
+        || git.state.to_string(),
+        |branch| format!("{branch} · {}", git.state),
+    );
+    println!(
+        "{}",
+        report::field_with("Git", branch, |v| match git.state {
+            "clean" => report::success(v),
+            "dirty" => report::warning(v),
+            _ => report::muted(v),
+        })
+    );
     if let (Some(staged), Some(unstaged), Some(untracked), Some(conflicts)) =
         (git.staged, git.unstaged, git.untracked, git.conflicts)
     {
-        lines.push(format!("  {staged} staged · {unstaged} unstaged · {untracked} untracked · {conflicts} conflicts"));
-    }
-    if !info.build_outputs.is_empty() {
-        lines.push("Build and environment folders".into())
-    }
-    for folder in info.build_outputs {
-        lines.push(format!(
-            "  {:>9}  {}",
-            scan::format::size(folder.bytes),
-            folder.path.display()
-        ))
+        let changes = [
+            (staged, "staged"),
+            (unstaged, "unstaged"),
+            (untracked, "untracked"),
+            (conflicts, "conflicted"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, state)| format!("{count} {state}"))
+        .collect::<Vec<_>>();
+        if !changes.is_empty() {
+            println!("{}", report::field("Changes", changes.join(" · ")));
+        }
     }
     if info.unreadable > 0 {
-        lines.push(format!(
-            "Partial measurement · {} unreadable folders",
-            info.unreadable
-        ))
+        println!(
+            "{}",
+            report::field_with(
+                "Incomplete",
+                format!("{} unreadable folders", info.unreadable),
+                |s| report::warning(s)
+            )
+        );
     }
-    for line in lines {
-        println!("{}", display(&line))
+    if info.ecosystems.is_empty() {
+        println!("\n{}", report::muted("No supported project manifest found"));
+    }
+    for language in info.ecosystems {
+        let name = match language.name {
+            "rust" => "Rust",
+            "node" => "Node.js",
+            "python" => "Python",
+            "go" => "Go",
+            other => other,
+        };
+        println!("\n{}", report::heading(name));
+        let count = language
+            .dependencies
+            .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+        println!("{}", report::field("Dependencies", count));
+        if let Some(dir) = language.workspace {
+            println!("{}", report::path_field("Workspace", dir.display()));
+        }
+        let locks = language
+            .lockfiles
+            .iter()
+            .map(|l| {
+                l.strip_prefix(&info.root)
+                    .unwrap_or(l)
+                    .display()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        let state = language.lock_state;
+        let description = match (state, locks.is_empty()) {
+            (_, true) => state.to_owned(),
+            ("present", _) => locks.join(", "),
+            _ => format!("{} · {state}", locks.join(", ")),
+        };
+        println!(
+            "{}",
+            report::field_with("Lockfile", description, |s| match state {
+                "missing" | "multiple" => report::warning(s),
+                _ => report::text(s),
+            })
+        );
+        if let Some(version) = language.declared {
+            println!("{}", report::field("Declared", version));
+        }
+        if let Some(tool) = language.available {
+            println!("{}", report::path_field(language.tool, tool.display()));
+        } else {
+            println!(
+                "{}",
+                report::field_with(language.tool, "missing from PATH", |s| report::warning(s))
+            );
+        }
+    }
+    if !info.build_outputs.is_empty() {
+        println!("\n{}", report::heading("Build and environment folders"));
+    }
+    for folder in info.build_outputs {
+        let relative = folder.path.strip_prefix(&info.root).unwrap_or(&folder.path);
+        let size = scan::format::size(folder.bytes);
+        println!(
+            "{}",
+            report::row(
+                2,
+                &[
+                    report::highlight(format!("{size:>9}")),
+                    report::path(report::plain(&relative.to_string_lossy()))
+                ]
+            )
+        );
     }
     Ok(())
 }

@@ -1,7 +1,13 @@
 //! State is outside the working directory. Usage reports and cleanup records
 //! live in separate stores so report retention cannot touch recovery payloads.
-use super::{format::visible, now, options::Operation, simplify};
+use super::{
+    format::{size, visible, visible_text},
+    now,
+    options::Operation,
+    simplify,
+};
 use crate::error::{LlaError, Result};
+use crate::theme::report as ui;
 use lla_plugin_utils::trash::TrashStore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -96,7 +102,10 @@ pub fn manage(op: &Operation, as_json: bool) -> Result<()> {
             if as_json {
                 println!("{}", json!({"restored":path,"id":id}));
             } else {
-                println!("Restored to {}", visible(&path));
+                println!(
+                    "{}",
+                    ui::row(0, &[ui::success("Restored to"), ui::path(visible(&path))])
+                );
             }
             Ok(())
         }
@@ -128,11 +137,19 @@ pub fn manage(op: &Operation, as_json: bool) -> Result<()> {
             }
             if as_json {
                 println!("{}", json!({"pins":entries}));
-            } else if entries.is_empty() {
-                println!("No persistent pins.");
             } else {
+                if let Operation::Unprotect(path) = op {
+                    println!(
+                        "{}",
+                        ui::row(0, &[ui::success("Removed pin"), ui::path(visible(path))])
+                    );
+                }
+                println!("{}", ui::heading("Protected paths"));
+                if entries.is_empty() {
+                    println!("  {}", ui::muted("No persistent pins."));
+                }
                 for path in entries {
-                    println!("Protected  {}", visible(&path));
+                    println!("  {}", ui::path(visible(&path)));
                 }
             }
             Ok(())
@@ -196,43 +213,75 @@ fn history(root: &Path, store: &TrashStore, as_json: bool) -> Result<()> {
     let actions = records(root)?;
     let managed = store.list().map_err(LlaError::Other)?;
     let mut items = Vec::new();
+    let has_quarantine = !managed.is_empty();
+    if !as_json && has_quarantine {
+        println!("{}", ui::heading("Managed quarantine"));
+    }
     for item in managed {
         let available = fs::symlink_metadata(&item.stored_path).is_ok();
-        if !as_json {
-            let advice = if available {
-                format!("lla scan --restore {}", item.id)
-            } else {
-                "missing payload".into()
-            };
+        if as_json {
+            items.push(json!({"id":item.id,"path":item.original_path,"bytes":item.size,"deleted_at":item.deleted_at,"available":available}));
+        } else {
             println!(
-                "{}  {}  {advice}",
-                item.deleted_at,
-                visible(&item.original_path)
+                "{}",
+                ui::row(
+                    2,
+                    &[
+                        ui::muted(ui::timestamp(item.deleted_at_epoch)),
+                        ui::label(format!("{:>9}", size(item.size))),
+                        ui::path(visible(&item.original_path)),
+                    ]
+                )
             );
+            let advice = if available {
+                ui::highlight(format!("lla scan --restore {}", item.id))
+            } else {
+                ui::warning("Missing payload. This item cannot be restored.")
+            };
+            println!("    {advice}");
         }
-        items.push(json!({"id":item.id,"path":item.original_path,"bytes":item.size,"deleted_at":item.deleted_at,"available":available}));
     }
     if as_json {
         println!("{}", json!({"actions":actions,"quarantine":items}));
     } else {
-        if actions.is_empty() && items.is_empty() {
-            println!("No cleanup history.");
+        if has_quarantine {
+            println!();
+        }
+        println!("{}", ui::heading("Cleanup history"));
+        if actions.is_empty() {
+            println!("  {}", ui::muted("No cleanup history."));
         }
         for item in actions {
-            let guidance = match (item.action.as_str(), item.state.as_str()) {
-                (_, "pending") => "interrupted or in progress, check both locations",
-                (_, "failed") => item.error.as_deref().unwrap_or("failed"),
-                ("trash", _) => "restore from system Trash or Recycle Bin",
-                ("delete", _) => "permanent, cannot be undone",
-                _ => "",
+            let state = match item.state.as_str() {
+                "done" => ui::success("Done"),
+                "restored" => ui::success("Restored"),
+                "failed" => ui::danger("Failed"),
+                "pending" => ui::warning("Pending"),
+                other => ui::warning(visible_text(other)),
             };
-            println!(
-                "{}  {}  {}  {}  {guidance}",
-                item.at,
-                item.action,
-                item.state,
-                visible(&item.path)
-            );
+            let action = match item.action.as_str() {
+                "quarantine" => ui::label("Quarantine"),
+                "trash" => ui::label("System Trash"),
+                "delete" => ui::label("Delete"),
+                "restore" => ui::label("Restore"),
+                other => ui::label(visible_text(other)),
+            };
+            let mut fields = vec![ui::muted(ui::timestamp(item.at)), action, state];
+            if item.bytes > 0 {
+                fields.push(ui::text(size(item.bytes)));
+            }
+            fields.push(ui::path(visible(&item.path)));
+            println!("{}", ui::row(2, &fields));
+            let guidance = match (item.action.as_str(), item.state.as_str()) {
+                (_, "pending") => ui::warning("Interrupted or in progress. Check both locations."),
+                (_, "failed") => ui::danger(visible_text(
+                    item.error.as_deref().unwrap_or("Operation failed."),
+                )),
+                ("trash", _) => ui::muted("Restore from system Trash or Recycle Bin."),
+                ("delete", _) => ui::warning("Permanent deletion. This cannot be undone."),
+                _ => continue,
+            };
+            println!("    {guidance}");
         }
     }
     Ok(())

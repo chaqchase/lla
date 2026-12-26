@@ -1,6 +1,8 @@
 use crate::commands::args::PluginOutputFormat;
 use crate::config::Config;
 use crate::error::{LlaError, Result};
+use crate::scan::format::visible;
+use crate::theme::report;
 use dashmap::DashMap;
 use libloading::Library;
 use lla_plugin_interface::{
@@ -22,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod catalog;
 pub(crate) mod grants;
+mod human;
 pub(crate) mod install;
 pub(crate) mod package;
 pub(crate) use catalog::diagnose_packages;
@@ -525,9 +528,7 @@ impl PluginManager {
         action: &str,
         args: &[String],
     ) -> Result<()> {
-        eprintln!(
-            "warning: 'lla plugin <plugin> <action>' is deprecated; use 'lla plugin run <plugin> <action> -- <arguments>'"
-        );
+        human::warn("'lla plugin <plugin> <action>' is deprecated. Use 'lla plugin run <plugin> <action> -- <arguments>'.");
         self.run_plugin_action(plugin_name, action, args, PluginOutputFormat::Human)
     }
 
@@ -590,7 +591,12 @@ impl PluginManager {
         match self.send_request(plugin_name, request)?.message {
             Some(Message::ActionResponse(response)) => {
                 if response.success {
-                    self.render_action_output(&action_schema, response.output, output_format)
+                    self.render_action_output(
+                        plugin_name,
+                        &action_schema,
+                        response.output,
+                        output_format,
+                    )
                 } else {
                     let error_msg = response.structured_error.map_or_else(
                         || {
@@ -629,6 +635,7 @@ impl PluginManager {
 
     fn render_action_output(
         &self,
+        plugin_name: &str,
         action: &ActionDescriptor,
         output: Option<proto::ActionOutput>,
         format: PluginOutputFormat,
@@ -671,7 +678,7 @@ impl PluginManager {
             }
         }
 
-        let json = match &output {
+        let json = || match &output {
             None | Some(Output::None(_)) => serde_json::Value::Null,
             Some(Output::Text(text)) => serde_json::Value::String(text.clone()),
             Some(Output::Value(value)) => typed_value_json(value),
@@ -697,10 +704,10 @@ impl PluginManager {
         match format {
             PluginOutputFormat::Json => println!(
                 "{}",
-                serde_json::to_string_pretty(&json)
+                serde_json::to_string_pretty(&json())
                     .map_err(|error| LlaError::Plugin(error.to_string()))?
             ),
-            PluginOutputFormat::Ndjson => match json {
+            PluginOutputFormat::Ndjson => match json() {
                 serde_json::Value::Array(values) => {
                     for value in values {
                         println!("{}", serde_json::to_string(&value).unwrap());
@@ -727,27 +734,19 @@ impl PluginManager {
                 }
                 writer.flush().map_err(LlaError::Io)?;
             }
-            PluginOutputFormat::Human => match output {
-                None | Some(Output::None(_)) => {}
-                Some(Output::Text(text)) => println!("{text}"),
-                Some(Output::Value(value)) => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&typed_value_json(&value)).unwrap()
-                ),
-                Some(Output::Table(table)) => {
-                    println!("{}", table.columns.join("\t"));
-                    for row in table.rows {
-                        println!(
-                            "{}",
-                            row.cells
-                                .iter()
-                                .map(typed_value_plain)
-                                .collect::<Vec<_>>()
-                                .join("\t")
-                        );
+            PluginOutputFormat::Human => {
+                let rendered = match output {
+                    None | Some(Output::None(_)) => return Ok(()),
+                    Some(Output::Text(text)) => {
+                        println!("{}", human::plugin_text(text, report::enabled()));
+                        return Ok(());
                     }
-                }
-            },
+                    Some(Output::Value(value)) => human::value(&value),
+                    Some(Output::Table(table)) => human::table(&table, report::width()),
+                };
+                let title = report::plain(&format!("{plugin_name} · {}", action.id));
+                println!("{}\n{rendered}", report::heading(title));
+            }
         }
         Ok(())
     }
@@ -1003,9 +1002,9 @@ impl PluginManager {
             .collect();
         missing.sort();
         for name in missing {
-            eprintln!(
-                "Warning: Enabled plugin not found: {name} (run `lla use` to update the enabled plugins)"
-            );
+            human::warn(format!(
+                "Enabled plugin not found: {name} (run `lla use` to update the enabled plugins)"
+            ));
         }
         Ok(())
     }
@@ -1046,10 +1045,10 @@ impl PluginManager {
                     match PluginManifest::from_path(&manifest_path) {
                         Ok(manifest) => {
                             if !manifest.supports_host_api(PLUGIN_API_VERSION) {
-                                eprintln!(
-                                    "⚠️ Plugin '{}' does not support host API v{}",
+                                human::warn(format!(
+                                    "Plugin '{}' does not support host API v{}",
                                     manifest.plugin.name, PLUGIN_API_VERSION
-                                );
+                                ));
                                 continue;
                             }
                             if names.is_some_and(|requested| {
@@ -1066,25 +1065,25 @@ impl PluginManager {
                                             manifest,
                                             manifest_path,
                                         )),
-                                        Ok(false) => eprintln!(
-                                            "⚠️ Plugin package '{}' is missing checksums.toml",
+                                        Ok(false) => human::warn(format!(
+                                            "Plugin package '{}' is missing checksums.toml",
                                             manifest.plugin.name
-                                        ),
-                                        Err(error) => eprintln!(
-                                        "⚠️ Plugin package '{}' failed checksum verification: {}",
-                                        manifest.plugin.name, error
-                                    ),
+                                        )),
+                                        Err(error) => human::warn(format!(
+                                            "Plugin package '{}' failed checksum verification: {}",
+                                            manifest.plugin.name, error
+                                        )),
                                     }
                                 }
-                                None => eprintln!(
-                                    "⚠️ Plugin '{}' entrypoint '{}' was not found in {}",
+                                None => human::warn(format!(
+                                    "Plugin '{}' entrypoint '{}' was not found in {}",
                                     manifest.plugin.name,
                                     manifest.plugin.entrypoint,
                                     path.display()
-                                ),
+                                )),
                             }
                         }
-                        Err(error) => eprintln!("⚠️ {error}"),
+                        Err(error) => human::warn(error),
                     }
                 }
                 continue;
@@ -1104,20 +1103,20 @@ impl PluginManager {
             }
 
             if let Err(error) = self.load_manifest_plugin(&entrypoint, &manifest) {
-                eprintln!(
-                    "⚠️ Failed to load plugin package '{}': {}",
+                human::warn(format!(
+                    "Failed to load plugin package '{}': {}",
                     manifest.plugin.name, error
-                );
+                ));
                 continue;
             }
             if self.loaded_plugin_matches_manifest(&manifest, &entrypoint) {
                 self.manifests.insert(name, manifest);
             } else {
                 self.unload_plugin_path(&entrypoint);
-                eprintln!(
-                    "⚠️ Plugin package '{}' does not match its v3 manifest",
+                human::warn(format!(
+                    "Plugin package '{}' does not match its v3 manifest",
                     manifest.plugin.name
-                );
+                ));
             }
         }
 
@@ -1148,14 +1147,21 @@ impl PluginManager {
             ))
         })?;
         let _data_guard = ScopedEnvVar::set_path("LLA_PLUGIN_DATA_DIR", verification_data.path());
-        println!("Plugin Platform v3 diagnostics");
+        println!("{}", report::heading("Plugin Platform v3 diagnostics"));
 
         for plugin_dir in paths {
             if !plugin_dir.is_dir() {
-                println!("  · {} (not present)", plugin_dir.display());
+                println!(
+                    "  {}",
+                    report::muted(format!("· {} (not present)", visible(plugin_dir)))
+                );
                 continue;
             }
-            println!("  ✓ {}", plugin_dir.display());
+            println!(
+                "  {} {}",
+                report::success("✓"),
+                report::path(visible(plugin_dir))
+            );
             let mut package_paths = fs::read_dir(plugin_dir)?
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<std::io::Result<Vec<_>>>()?;
@@ -1165,10 +1171,12 @@ impl PluginManager {
                     if let Some(version) = detect_legacy_plugin_api(&path) {
                         found += 1;
                         healthy = false;
-                        println!(
-                            "    ✗ {}: API v{} is disabled; run `lla plugin migrate --prebuilt` for official plugins",
-                            path.display(),
-                            version
+                        human::issue(
+                            report::danger("✗"),
+                            format!(
+                                "{}: API v{version} is disabled. Run `lla plugin migrate --prebuilt` for official plugins.",
+                                visible(&path)
+                            ),
                         );
                     }
                     continue;
@@ -1181,21 +1189,27 @@ impl PluginManager {
                 match PluginManifest::from_path(&manifest_path) {
                     Ok(manifest) => {
                         if let Some(selected) = seen_names.get(&manifest.plugin.name) {
-                            println!(
-                                "    ! {} at {} is shadowed by {}",
-                                manifest.plugin.name,
-                                manifest_path.display(),
-                                selected.display()
+                            human::issue(
+                                report::warning("!"),
+                                format!(
+                                    "{} at {} is shadowed by {}",
+                                    manifest.plugin.name,
+                                    visible(&manifest_path),
+                                    visible(selected)
+                                ),
                             );
                         } else {
                             seen_names.insert(manifest.plugin.name.clone(), manifest_path.clone());
                         }
                         if let Some(selected) = seen_ids.get(&manifest.plugin.id) {
-                            println!(
-                                "    ! ID {} at {} is already provided by {}",
-                                manifest.plugin.id,
-                                manifest_path.display(),
-                                selected.display()
+                            human::issue(
+                                report::warning("!"),
+                                format!(
+                                    "ID {} at {} is already provided by {}",
+                                    manifest.plugin.id,
+                                    visible(&manifest_path),
+                                    visible(selected)
+                                ),
                             );
                         } else {
                             seen_ids.insert(manifest.plugin.id.clone(), manifest_path.clone());
@@ -1213,49 +1227,73 @@ impl PluginManager {
                             });
                         if compatible && runtime_matches && checksums_verified {
                             println!(
-                                "    ✓ {} v{} (API {}..={}, checksums + contract verified)",
-                                manifest.plugin.name,
-                                manifest.plugin.version,
-                                manifest.plugin.api_min,
-                                manifest.plugin.api_max
+                                "{}",
+                                report::row(
+                                    4,
+                                    &[
+                                        report::success("✓"),
+                                        report::highlight(report::plain(&format!(
+                                            "{} v{}",
+                                            manifest.plugin.name, manifest.plugin.version
+                                        ))),
+                                        report::muted(format!(
+                                            "API {}  ·  checksums + contract verified",
+                                            catalog::api(&manifest)
+                                        )),
+                                    ]
+                                )
                             );
                         } else {
                             healthy = false;
                             let checksum_error = checksum_result.err();
-                            println!(
-                                "    ✗ {}: {}",
-                                manifest.plugin.name,
-                                if !compatible {
-                                    "incompatible API"
-                                } else if entrypoint.is_none() {
-                                    "missing entrypoint"
-                                } else if let Some(error) = checksum_error.as_deref() {
-                                    error
-                                } else if !checksums_verified {
-                                    "missing checksums.toml"
-                                } else if catalog::STATIC_MUSL
-                                    && manifest.plugin.runtime == PluginRuntime::Native
-                                {
-                                    catalog::NATIVE_UNAVAILABLE
-                                } else if !runtime_matches {
-                                    "manifest/runtime metadata mismatch"
-                                } else {
-                                    ""
-                                }
+                            human::issue(
+                                report::danger("✗"),
+                                format!(
+                                    "{}: {}",
+                                    manifest.plugin.name,
+                                    if !compatible {
+                                        "incompatible API"
+                                    } else if entrypoint.is_none() {
+                                        "missing entrypoint"
+                                    } else if let Some(error) = checksum_error.as_deref() {
+                                        error
+                                    } else if !checksums_verified {
+                                        "missing checksums.toml"
+                                    } else if catalog::STATIC_MUSL
+                                        && manifest.plugin.runtime == PluginRuntime::Native
+                                    {
+                                        catalog::NATIVE_UNAVAILABLE
+                                    } else if !runtime_matches {
+                                        "manifest/runtime metadata mismatch"
+                                    } else {
+                                        ""
+                                    }
+                                ),
                             );
                         }
                     }
                     Err(error) => {
                         healthy = false;
-                        println!("    ✗ {error}");
+                        human::issue(report::danger("✗"), error);
                     }
                 }
             }
         }
-        println!("  {} plugin artifact(s) checked", found);
+        let total = format!("{found} plugin artifact(s) checked");
+        println!(
+            "  {}",
+            if healthy {
+                report::success(total)
+            } else {
+                report::danger(total)
+            }
+        );
         if !self.shadowed_plugins.is_empty() {
             for (name, path) in &self.shadowed_plugins {
-                println!("    ! {name} is shadowed at {}", path.display());
+                human::issue(
+                    report::warning("!"),
+                    format!("{name} is shadowed at {}", visible(path)),
+                );
             }
         }
         Ok(healthy)
@@ -1265,20 +1303,20 @@ impl PluginManager {
         let mut probe = PluginManager::new(self.config.clone());
         let matches = match probe.load_manifest_plugin(entrypoint, manifest) {
             Err(error) => {
-                eprintln!(
-                    "⚠️ Plugin '{}' could not be loaded for verification: {}",
+                human::warn(format!(
+                    "Plugin '{}' could not be loaded for verification: {}",
                     manifest.plugin.name, error
-                );
+                ));
                 false
             }
             Ok(()) if !probe.loaded_plugin_matches_manifest(manifest, entrypoint) => false,
             Ok(()) => match probe.verify_functional_contract(manifest) {
                 Ok(()) => true,
                 Err(error) => {
-                    eprintln!(
-                        "⚠️ Plugin '{}' failed v3 functional verification: {}",
+                    human::warn(format!(
+                        "Plugin '{}' failed v3 functional verification: {}",
                         manifest.plugin.name, error
-                    );
+                    ));
                     false
                 }
             },
@@ -1495,66 +1533,91 @@ impl PluginManager {
     pub fn print_manifest(&self, plugin_name: &str, permissions_only: bool) -> Result<()> {
         let manifest = catalog::inspect(&self.config.plugin_search_paths(None), plugin_name)?;
 
+        let plugin = &manifest.plugin;
         if !permissions_only {
-            println!("{} v{}", manifest.plugin.name, manifest.plugin.version);
-            println!("  ID: {}", manifest.plugin.id);
-            println!("  Runtime: {:?}", manifest.plugin.runtime);
-            if catalog::STATIC_MUSL && manifest.plugin.runtime == PluginRuntime::Native {
-                println!("  {}", catalog::NATIVE_UNAVAILABLE);
-            }
             println!(
-                "  API: {}..={}",
-                manifest.plugin.api_min, manifest.plugin.api_max
+                "{}",
+                report::heading(report::plain(&format!(
+                    "{} v{}",
+                    plugin.name, plugin.version
+                )))
             );
-            if !manifest.plugin.description.is_empty() {
-                println!("  {}", manifest.plugin.description);
+            if !plugin.description.is_empty() {
+                catalog::description(&plugin.description);
             }
+            catalog::attribute("ID", &plugin.id);
+            catalog::attribute(
+                "Runtime",
+                match plugin.runtime {
+                    PluginRuntime::Native => "Native",
+                    PluginRuntime::WasmComponent => "WASM component",
+                },
+            );
+            if catalog::STATIC_MUSL && plugin.runtime == PluginRuntime::Native {
+                println!("  {}", report::warning(catalog::NATIVE_UNAVAILABLE));
+            }
+            catalog::attribute("API", catalog::api(&manifest));
             if !manifest.capabilities.formats.is_empty() {
-                println!("  Formats: {}", manifest.capabilities.formats.join(", "));
-            }
-            for action in &manifest.actions {
-                println!("  {} — {}", action.id, action.description);
-                for example in &action.examples {
-                    println!("    {example}");
-                }
+                catalog::attribute("Formats", manifest.capabilities.formats.join(", "));
             }
             if !manifest.fields.is_empty() {
-                println!(
-                    "  Fields: {}",
+                catalog::attribute(
+                    "Fields",
                     manifest
                         .fields
                         .iter()
-                        .map(|field| field.name.as_str())
+                        .map(|f| f.name.as_str())
                         .collect::<Vec<_>>()
-                        .join(", ")
+                        .join(", "),
                 );
             }
+            if !manifest.actions.is_empty() {
+                println!("\n{}", report::heading("Actions"));
+                for action in &manifest.actions {
+                    catalog::attribute(&report::plain(&action.id), &action.description);
+                    for example in &action.examples {
+                        println!("    {}", report::highlight(report::plain(example)));
+                    }
+                }
+            }
+            println!();
         }
-
-        println!("Permissions for {}:", manifest.plugin.name);
         println!(
-            "  Filesystem: {}",
-            if manifest.permissions.filesystem.is_empty() {
-                "none".to_string()
-            } else {
-                manifest.permissions.filesystem.join(", ")
-            }
+            "{}",
+            report::heading(format!("Permissions for {}", report::plain(&plugin.name)))
         );
-        println!(
-            "  Network: {}",
-            if manifest.permissions.network.is_empty() {
-                "none".to_string()
-            } else {
-                manifest.permissions.network.join(", ")
-            }
-        );
-        println!("  Process execution: {}", manifest.permissions.process);
-        println!("  Clipboard: {}", manifest.permissions.clipboard);
-        println!("  Open URL: {}", manifest.permissions.open_url);
-        if manifest.plugin.runtime == PluginRuntime::Native {
-            println!("  Native code is fully trusted. Permissions are declarations only.");
+        let permissions = &manifest.permissions;
+        for (key, scopes) in [
+            ("Filesystem", &permissions.filesystem),
+            ("Network", &permissions.network),
+        ] {
+            catalog::attribute(
+                key,
+                if scopes.is_empty() {
+                    "none".to_string()
+                } else {
+                    scopes.join(", ")
+                },
+            );
+        }
+        catalog::attribute("Process execution", permissions.process);
+        catalog::attribute("Clipboard", permissions.clipboard);
+        catalog::attribute("Open URL", permissions.open_url);
+        let native = plugin.runtime == PluginRuntime::Native;
+        let note = if native {
+            "Native code is fully trusted. Permissions are declarations only."
         } else {
-            println!("  WASM capabilities require explicit grants.");
+            "WASM capabilities require explicit grants."
+        };
+        for line in report::wrap(note, report::width().saturating_sub(2)) {
+            println!(
+                "  {}",
+                if native {
+                    report::warning(line)
+                } else {
+                    report::muted(line)
+                }
+            );
         }
         Ok(())
     }
@@ -1562,7 +1625,7 @@ impl PluginManager {
     fn load_plugin_candidates(&mut self, candidates: Vec<PathBuf>) {
         for path in candidates {
             if let Err(e) = self.load_plugin(&path) {
-                eprintln!("Failed to load plugin {:?}: {}", path, e);
+                human::warn(format!("Failed to load plugin {}: {e}", visible(&path)));
             }
         }
     }
@@ -1855,7 +1918,7 @@ impl PluginManager {
         for name in enabled_names {
             if self.supports_format(&name, plugin_format) {
                 if let Some(field) = self.format_field_for_plugin(&name, entry, plugin_format) {
-                    result.push(field);
+                    result.push(human::plugin_text(field, report::enabled()));
                 }
             }
         }
@@ -1923,7 +1986,7 @@ impl PluginManager {
                                 cache_scope.clone(),
                             ))
                             .or_default()
-                            .push(field);
+                            .push(human::plugin_text(field, report::enabled()));
                     }
                 }
             }
@@ -1952,7 +2015,7 @@ impl PluginManager {
 
     pub fn clean_plugins(&mut self, plugins_dir: &Path) -> Result<()> {
         let _guard = install::begin_update(plugins_dir)?;
-        println!("🔄 Starting plugin cleaning...");
+        println!("{}", report::heading("Plugin cleanup"));
 
         let mut failed_plugins = Vec::new();
 
@@ -1972,7 +2035,6 @@ impl PluginManager {
                 if !manifest_path.try_exists()? && !path.join("checksums.toml").try_exists()? {
                     continue;
                 }
-                println!("📦 Checking v3 plugin package: {:?}", path);
                 let manifest = if is_regular_directory(&path) && is_regular_file(&manifest_path) {
                     PluginManifest::from_path(&manifest_path).ok()
                 } else {
@@ -1984,7 +2046,10 @@ impl PluginManager {
                             || ensure_wasm_runtime_available(&m.plugin.name).is_err()
                     })
                 {
-                    println!("Skipping {path:?}. This build cannot verify its runtime.");
+                    human::issue(
+                        report::warning("Skipped"),
+                        format!("{} · This build cannot verify its runtime.", visible(&path)),
+                    );
                     continue;
                 }
                 let valid = manifest
@@ -1998,9 +2063,17 @@ impl PluginManager {
                             && self.manifest_matches_runtime(&manifest, &entrypoint)
                     });
                 if valid {
-                    println!("✅ Plugin package is valid: {:?}", path);
+                    println!(
+                        "  {} {}",
+                        report::success("✓ Valid"),
+                        report::path(visible(&path))
+                    );
                 } else {
-                    println!("❌ Plugin package is invalid: {:?}", path);
+                    println!(
+                        "  {} {}",
+                        report::danger("✗ Invalid"),
+                        report::path(visible(&path))
+                    );
                     failed_plugins.push(path);
                 }
                 continue;
@@ -2009,23 +2082,39 @@ impl PluginManager {
             if let Some(extension) = path.extension() {
                 if extension == "so" || extension == "dll" || extension == "dylib" {
                     if catalog::STATIC_MUSL {
-                        println!("Skipping {path:?}. {}", catalog::NATIVE_UNAVAILABLE);
+                        human::issue(
+                            report::warning("Skipped"),
+                            format!("{} · {}", visible(&path), catalog::NATIVE_UNAVAILABLE),
+                        );
                         continue;
                     }
-                    println!("📦 Checking plugin: {:?}", path);
 
                     match std::panic::catch_unwind(|| self.validate_plugin(&path)) {
-                        Ok(Ok(true)) => println!("✅ Plugin is valid: {:?}", path),
+                        Ok(Ok(true)) => println!(
+                            "  {} {}",
+                            report::success("✓ Valid"),
+                            report::path(visible(&path))
+                        ),
                         Ok(Ok(false)) => {
-                            println!("❌ Plugin is invalid: {:?}", path);
+                            println!(
+                                "  {} {}",
+                                report::danger("✗ Invalid"),
+                                report::path(visible(&path))
+                            );
                             failed_plugins.push(path);
                         }
                         Ok(Err(e)) => {
-                            println!("❌ Error validating plugin {:?}: {}", path, e);
+                            human::issue(
+                                report::danger("✗"),
+                                format!("Error validating plugin {}: {e}", visible(&path)),
+                            );
                             failed_plugins.push(path);
                         }
                         Err(_) => {
-                            println!("❌ Plugin validation panicked: {:?}", path);
+                            human::issue(
+                                report::danger("✗"),
+                                format!("Plugin validation panicked: {}", visible(&path)),
+                            );
                             failed_plugins.push(path);
                         }
                     }
@@ -2052,16 +2141,27 @@ impl PluginManager {
                 ));
             }
             if let Err(e) = fs::rename(&path, &destination) {
-                eprintln!("⚠️ Failed to quarantine invalid plugin {:?}: {}", path, e);
+                human::warn(format!(
+                    "Failed to quarantine invalid plugin {}: {}",
+                    visible(&path),
+                    e
+                ));
             } else {
                 println!(
-                    "🗑️ Quarantined invalid plugin at {:?} (recoverable)",
-                    destination
+                    "{}",
+                    report::row(
+                        2,
+                        &[
+                            report::warning("Quarantined invalid plugin at"),
+                            report::path(visible(&destination)),
+                            report::muted("(recoverable)")
+                        ]
+                    )
                 );
             }
         }
 
-        println!("✨ Plugin cleaning complete");
+        println!("  {}", report::label("Plugin cleaning complete"));
         Ok(())
     }
 

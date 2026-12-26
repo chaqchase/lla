@@ -43,6 +43,11 @@ completion locations, enabled plugins and shortcut actions. Shell checks look
 in standard locations. A custom shell setup can work even if lla cannot find
 its startup line.
 
+The terminal report starts with a summary, then shows failed checks and
+warnings before successful checks. Suggested repairs appear below the
+affected item. The report uses your selected theme and adapts to the
+terminal width. Run `lla --no-color doctor` for a plain copy.
+
 A **warning** identifies an unavailable optional feature or a setup that needs
 review. A **failure** means a configured feature could not be used or validated.
 Each warning and failure suggests a repair. For example, if a project profile

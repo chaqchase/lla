@@ -66,7 +66,11 @@ pub fn run(args: &mut Args, config: &Config, plugins: &mut PluginManager) -> Res
                 if !first {
                     writeln!(out)?
                 }
-                writeln!(out, "{}:", args.directory)?;
+                writeln!(
+                    out,
+                    "{}:",
+                    crate::theme::report::heading(crate::theme::report::plain(&args.directory))
+                )?;
             }
             let text = file_utils::render(args, config, plugins, &listing)?;
             if !text.is_empty() {

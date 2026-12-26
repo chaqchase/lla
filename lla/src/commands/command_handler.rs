@@ -8,11 +8,9 @@ use crate::config::{self, Config, ShortcutCommand};
 use crate::error::{LlaError, Result};
 use crate::installer::PluginInstaller;
 use crate::plugin::{PluginManager, DYNAMIC_PLUGINS_AVAILABLE, DYNAMIC_PLUGINS_UNAVAILABLE};
-use crate::utils::color::ColorState;
+use crate::theme::report;
 use clap_complete;
-use colored::*;
 use dialoguer::{Input, Select};
-use lla_plugin_utils::ui::components::LlaDialoguerTheme;
 use std::fs::{self, create_dir_all, File};
 use std::io::{IsTerminal, Write};
 
@@ -47,7 +45,6 @@ fn command_requires_dynamic_plugins(args: &Args) -> bool {
 fn install_completion(
     shell: clap_complete::Shell,
     app: &mut clap::App,
-    color_state: &ColorState,
     custom_path: Option<&str>,
     output_path: Option<&str>,
 ) -> Result<()> {
@@ -68,15 +65,11 @@ fn install_completion(
             }
             let mut file = File::create(path)?;
             file.write_all(&buf)?;
-            if color_state.is_enabled() {
-                println!(
-                    "✓ Generated {} shell completion to {}",
-                    format!("{:?}", shell).green(),
-                    path.cyan()
-                );
-            } else {
-                println!("✓ Generated {:?} shell completion to {}", shell, path);
-            }
+            println!(
+                "✓ Generated {} shell completion to {}",
+                report::success(format!("{shell:?}")),
+                report::path(path)
+            );
             Ok(())
         }
         (None, Some(path)) => {
@@ -88,21 +81,12 @@ fn install_completion(
             }
             fs::write(install_path, buf)?;
 
-            if color_state.is_enabled() {
-                println!(
-                    "✓ {} shell completion installed to {}",
-                    format!("{:?}", shell).green(),
-                    install_path.display().to_string().cyan()
-                );
-                println!("ℹ {}", post_install_msg.cyan());
-            } else {
-                println!(
-                    "✓ {:?} shell completion installed to {}",
-                    shell,
-                    install_path.display()
-                );
-                println!("ℹ {}", post_install_msg);
-            }
+            println!(
+                "✓ {} shell completion installed to {}",
+                report::success(format!("{shell:?}")),
+                report::path(install_path.display())
+            );
+            println!("ℹ {}", report::highlight(post_install_msg));
             Ok(())
         }
     }
@@ -118,8 +102,6 @@ pub fn handle_command(
         return Err(LlaError::Plugin(DYNAMIC_PLUGINS_UNAVAILABLE.to_string()));
     }
 
-    let color_state = ColorState::new(args);
-
     match &args.command {
         Some(Command::PrintLicense) => {
             std::io::stdout()
@@ -132,14 +114,13 @@ pub fn handle_command(
             install_completion(
                 *shell,
                 &mut app,
-                &color_state,
                 custom_path.as_deref(),
                 output_path.as_deref(),
             )
         }
         Some(Command::Theme) => crate::theme::select_theme(config),
-        Some(Command::ThemePull) => crate::theme::pull_themes(&color_state),
-        Some(Command::ThemeInstall(path)) => crate::theme::install_themes(path, &color_state),
+        Some(Command::ThemePull) => crate::theme::pull_themes(),
+        Some(Command::ThemeInstall(path)) => crate::theme::install_themes(path),
         Some(Command::ThemePreview(name)) => crate::theme::preview_theme(name),
         Some(Command::Shortcut(action)) => {
             // A management command may persist its changes. Never copy the
@@ -148,10 +129,10 @@ pub fn handle_command(
                 action,
                 ShortcutAction::List | ShortcutAction::Run(..) | ShortcutAction::Export(_)
             ) {
-                handle_shortcut_action(action, config, &color_state)
+                handle_shortcut_action(action, config)
             } else {
                 let mut global = Config::load(&Config::get_config_path())?;
-                handle_shortcut_action(action, &mut global, &color_state)
+                handle_shortcut_action(action, &mut global)
             }
         }
         Some(Command::Install(source, selection)) => {
@@ -258,77 +239,65 @@ pub fn handle_command(
     }
 }
 
-fn handle_shortcut_action(
-    action: &ShortcutAction,
-    config: &mut Config,
-    color_state: &ColorState,
-) -> Result<()> {
+fn handle_shortcut_action(action: &ShortcutAction, config: &mut Config) -> Result<()> {
     match action {
         ShortcutAction::Add(name, command) => {
             config.add_shortcut(name.clone(), command.clone())?;
-            if color_state.is_enabled() {
-                println!(
-                    "✓ Added shortcut '{}' -> {} {}",
-                    name.green(),
-                    command.plugin_name.cyan(),
-                    command.action.cyan()
-                );
-            } else {
-                println!(
-                    "✓ Added shortcut '{}' -> {} {}",
-                    name, command.plugin_name, command.action
-                );
-            }
+            println!(
+                "✓ Added shortcut '{}' -> {} {}",
+                report::success(name),
+                report::highlight(&command.plugin_name),
+                report::highlight(&command.action)
+            );
             if let Some(desc) = &command.description {
-                println!("  Description: {}", desc);
+                println!("  {}", report::muted(report::plain(desc)));
             }
             Ok(())
         }
         ShortcutAction::Remove(name) => {
             if config.get_shortcut(name).is_some() {
                 config.remove_shortcut(name)?;
-                if color_state.is_enabled() {
-                    println!("✓ Removed shortcut '{}'", name.green());
-                } else {
-                    println!("✓ Removed shortcut '{}'", name);
-                }
-            } else if color_state.is_enabled() {
-                println!("✗ Shortcut '{}' not found", name.red());
+                println!("✓ Removed shortcut '{}'", report::success(name));
             } else {
-                println!("✗ Shortcut '{}' not found", name);
+                println!("✗ Shortcut '{}' not found", report::danger(name));
             }
             Ok(())
         }
         ShortcutAction::List => {
             if config.shortcuts.is_empty() {
-                println!("No shortcuts configured");
+                println!("{}", report::muted("No shortcuts configured"));
                 return Ok(());
             }
-            if color_state.is_enabled() {
-                println!("\n{}", "Configured Shortcuts:".cyan().bold());
-            } else {
-                println!("\nConfigured Shortcuts:");
-            }
-            for (name, cmd) in &config.shortcuts {
-                if color_state.is_enabled() {
-                    println!(
-                        "\n{} → {} {}",
-                        name.green(),
-                        cmd.plugin_name.cyan(),
-                        cmd.action.cyan()
-                    );
-                } else {
-                    println!("\n{} → {} {}", name, cmd.plugin_name, cmd.action);
-                }
+            println!("{}", report::heading("Configured shortcuts"));
+            let mut shortcuts: Vec<_> = config.shortcuts.iter().collect();
+            shortcuts.sort_by_key(|(name, _)| *name);
+            for (name, cmd) in shortcuts {
+                println!(
+                    "{}",
+                    report::row(
+                        2,
+                        &[
+                            report::label(report::plain(name)),
+                            report::muted("→"),
+                            report::highlight(report::plain(&format!(
+                                "{} {}",
+                                cmd.plugin_name, cmd.action
+                            ))),
+                        ]
+                    )
+                );
                 if let Some(desc) = &cmd.description {
-                    println!("  Description: {}", desc);
+                    for line in
+                        report::wrap(&report::plain(desc), report::width().saturating_sub(4))
+                    {
+                        println!("    {}", report::muted(line));
+                    }
                 }
             }
-            println!();
             Ok(())
         }
         ShortcutAction::Create => {
-            let theme = LlaDialoguerTheme::default();
+            let theme = report::dialog();
 
             // Create plugin manager to query plugins
             let mut plugin_manager = PluginManager::new(config.clone());
@@ -342,7 +311,10 @@ fn handle_shortcut_action(
                 .collect();
 
             if plugin_names.is_empty() {
-                println!("✗ No plugins found. Install plugins first");
+                println!(
+                    "{}",
+                    report::warning("No plugins found. Install plugins first.")
+                );
                 return Ok(());
             }
 
@@ -372,7 +344,7 @@ fn handle_shortcut_action(
 
                         if selection == items_with_cancel.len() - 1 {
                             // User selected Cancel
-                            println!("✗ Cancelled");
+                            println!("{}", report::muted("Cancelled"));
                             return Ok(());
                         }
 
@@ -383,31 +355,20 @@ fn handle_shortcut_action(
                         let actions = match plugin_manager.get_plugin_actions(selected_plugin) {
                             Ok(acts) => acts,
                             Err(e) => {
-                                if color_state.is_enabled() {
-                                    println!(
-                                        "✗ Failed to get actions for plugin '{}': {}",
-                                        selected_plugin.red(),
-                                        e
-                                    );
-                                } else {
-                                    println!(
-                                        "✗ Failed to get actions for plugin '{}': {}",
-                                        selected_plugin, e
-                                    );
-                                }
+                                println!(
+                                    "✗ Failed to get actions for plugin '{}': {}",
+                                    report::danger(selected_plugin),
+                                    e
+                                );
                                 return Ok(());
                             }
                         };
 
                         if actions.is_empty() {
-                            if color_state.is_enabled() {
-                                println!(
-                                    "✗ No actions available for plugin '{}'",
-                                    selected_plugin.red()
-                                );
-                            } else {
-                                println!("✗ No actions available for plugin '{}'", selected_plugin);
-                            }
+                            println!(
+                                "✗ No actions available for plugin '{}'",
+                                report::danger(selected_plugin)
+                            );
                             return Ok(());
                         }
 
@@ -450,20 +411,13 @@ fn handle_shortcut_action(
                                 .interact_text()?;
 
                             if shortcut_name.is_empty() {
-                                println!("✗ Shortcut name cannot be empty\n");
+                                println!("{}", report::danger("Shortcut name cannot be empty"));
                                 WizardState::EnterName(plugin.clone(), action.clone())
                             } else if config.get_shortcut(&shortcut_name).is_some() {
-                                if color_state.is_enabled() {
-                                    println!(
-                                        "✗ Shortcut '{}' already exists. Try a different name.\n",
-                                        shortcut_name.red()
-                                    );
-                                } else {
-                                    println!(
-                                        "✗ Shortcut '{}' already exists. Try a different name.\n",
-                                        shortcut_name
-                                    );
-                                }
+                                println!(
+                                    "✗ Shortcut '{}' already exists. Try a different name.\n",
+                                    report::danger(shortcut_name)
+                                );
                                 WizardState::EnterName(plugin.clone(), action.clone())
                             } else {
                                 WizardState::EnterDescription(
@@ -510,20 +464,20 @@ fn handle_shortcut_action(
 
                             config.add_shortcut(name.clone(), shortcut_cmd)?;
 
-                            if color_state.is_enabled() {
-                                println!(
-                                    "\n✓ Created shortcut '{}' → {} {}",
-                                    name.green(),
-                                    plugin.cyan(),
-                                    action.cyan()
-                                );
-                            } else {
-                                println!("\n✓ Created shortcut '{}' → {} {}", name, plugin, action);
-                            }
+                            println!(
+                                "\n✓ Created shortcut '{}' → {} {}",
+                                report::success(name),
+                                report::highlight(plugin),
+                                report::highlight(action)
+                            );
                             if let Some(desc) = &final_description {
-                                println!("  Description: {}", desc);
+                                println!("  {}", report::muted(report::plain(desc)));
                             }
-                            println!("\n  Usage: {} {}", "lla".cyan(), name.green());
+                            println!(
+                                "\n  Usage: {} {}",
+                                report::highlight("lla"),
+                                report::success(name)
+                            );
 
                             WizardState::Done
                         }
@@ -554,19 +508,11 @@ fn handle_shortcut_action(
                 Some(path) => {
                     // Write to file
                     fs::write(path, toml_string)?;
-                    if color_state.is_enabled() {
-                        println!(
-                            "✓ Exported {} shortcuts to {}",
-                            config.shortcuts.len().to_string().green(),
-                            path.cyan()
-                        );
-                    } else {
-                        println!(
-                            "✓ Exported {} shortcuts to {}",
-                            config.shortcuts.len(),
-                            path
-                        );
-                    }
+                    println!(
+                        "✓ Exported {} shortcuts to {}",
+                        report::success(config.shortcuts.len()),
+                        report::path(path)
+                    );
                 }
                 None => {
                     // Print to stdout
@@ -612,35 +558,21 @@ fn handle_shortcut_action(
                 }
                 config.save(&Config::get_config_path())?;
 
-                if color_state.is_enabled() {
-                    println!(
-                        "✓ Imported {} shortcuts, skipped {} conflicts",
-                        added.to_string().green(),
-                        skipped.to_string().yellow()
-                    );
-                } else {
-                    println!(
-                        "✓ Imported {} shortcuts, skipped {} conflicts",
-                        added, skipped
-                    );
-                }
+                println!(
+                    "✓ Imported {} shortcuts, skipped {} conflicts",
+                    report::success(added),
+                    report::warning(skipped)
+                );
             } else {
                 // Replace mode: replace all shortcuts
                 config.shortcuts = import_data.shortcuts;
                 config.plugin_aliases = import_data.plugin_aliases;
                 config.save(&Config::get_config_path())?;
 
-                if color_state.is_enabled() {
-                    println!(
-                        "✓ Imported {} shortcuts (replaced existing)",
-                        config.shortcuts.len().to_string().green()
-                    );
-                } else {
-                    println!(
-                        "✓ Imported {} shortcuts (replaced existing)",
-                        config.shortcuts.len()
-                    );
-                }
+                println!(
+                    "✓ Imported {} shortcuts (replaced existing)",
+                    report::success(config.shortcuts.len())
+                );
             }
             Ok(())
         }
@@ -651,11 +583,7 @@ fn handle_shortcut_action(
                 handle_plugin_action(config, &plugin_name, &action, args)
             }
             None => {
-                if color_state.is_enabled() {
-                    println!("✗ Shortcut '{}' not found", name.red());
-                } else {
-                    println!("✗ Shortcut '{}' not found", name);
-                }
+                println!("✗ Shortcut '{}' not found", report::danger(name));
                 Ok(())
             }
         },

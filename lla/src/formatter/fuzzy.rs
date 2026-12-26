@@ -1,8 +1,8 @@
 use super::{render_entry_name, FileFormatter};
 use crate::error::Result;
 use crate::plugin::PluginManager;
+use crate::theme::report;
 use crate::utils::color::*;
-use colored::*;
 use lla_plugin_interface::proto::DecoratedEntry;
 use std::io::IsTerminal;
 use std::time::{Duration, SystemTime};
@@ -42,7 +42,7 @@ impl FuzzyFormatter {
             "  {} {}  {}  {}  {}  {}",
             prefix,
             name_display,
-            entry.path.bright_black(),
+            report::muted(report::plain(&entry.path)),
             perms_display,
             size,
             date

@@ -888,8 +888,8 @@ impl GitFormatter {
         let branch_color = Self::get_theme_color(&theme.colors.executable);
         let upstream_color = Self::get_theme_color(&theme.colors.symlink);
         let hash_color = Self::get_theme_color(&theme.colors.symlink);
-        let ahead_color = Self::get_theme_color(&ColorValue::Named("yellow".to_string()));
-        let behind_color = Self::get_theme_color(&ColorValue::Named("red".to_string()));
+        let ahead_color = crate::theme::palette::current().warning.colored();
+        let behind_color = crate::theme::palette::current().danger.colored();
 
         let branch_label = if info.branch.is_empty() {
             "HEAD".to_string()
@@ -1081,7 +1081,7 @@ impl FileFormatter for GitFormatter {
         };
         let root = match GitFormatter::repo_root(probe_dir) {
             Some(root) => root,
-            None => return Ok("Not a git repository".red().to_string()),
+            None => return Ok(theme::report::warning("Not a git repository").to_string()),
         };
 
         let (git_info, repo_status) = GitFormatter::load_status(&root)?;

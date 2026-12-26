@@ -2,7 +2,7 @@ use super::render_entry_name;
 use super::FileFormatter;
 use crate::error::Result;
 use crate::plugin::PluginManager;
-use crate::theme::{self, ColorValue};
+use crate::theme;
 use crate::utils::color;
 use crate::utils::dates::local_time;
 use colored::*;
@@ -46,7 +46,7 @@ impl TimelineFormatter {
     }
 
     fn get_separator_color() -> Color {
-        theme::color_value_to_color(&ColorValue::Named("bright black".to_string()))
+        theme::palette::current().muted.colored()
     }
 
     fn get_time_color() -> Color {

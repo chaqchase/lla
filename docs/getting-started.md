@@ -143,7 +143,7 @@ usual `lla` executable in place.
 On Linux or macOS, run these commands in a writable directory.
 
 ```bash
-lla upgrade --version v0.9.4-preview.1 --path ./lla-preview
+lla upgrade --version v0.9.4-preview.2 --path ./lla-preview
 ./lla-preview --version
 ./lla-preview doctor
 ```
@@ -151,10 +151,15 @@ lla upgrade --version v0.9.4-preview.1 --path ./lla-preview
 In PowerShell, run the equivalent commands.
 
 ```powershell
-lla upgrade --version v0.9.4-preview.1 --path .\lla-preview.exe
+lla upgrade --version v0.9.4-preview.2 --path .\lla-preview.exe
 .\lla-preview.exe --version
 .\lla-preview.exe doctor
 ```
+
+If you already have a separate preview.1 executable, run
+`./lla-preview upgrade --channel preview` to update that copy. Check the
+new report layout with `./lla-preview project` and compare
+`./lla-preview doctor` with `./lla-preview --no-color doctor`.
 
 A second executable still shares your usual settings and plugins. For a first
 test, run `./lla-preview -F` in a large folder. Start typing as soon as the
@@ -185,10 +190,10 @@ On a system with no existing installation, the tagged Bash installer can
 select the latest eligible preview. It requires Python 3.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chaqchase/lla/v0.9.4-preview.1/install.sh | bash -s -- --channel preview
+curl -fsSL https://raw.githubusercontent.com/chaqchase/lla/v0.9.4-preview.2/install.sh | bash -s -- --channel preview
 ```
 
-On Windows, download the [tagged PowerShell installer](https://raw.githubusercontent.com/chaqchase/lla/v0.9.4-preview.1/install.ps1).
+On Windows, download the [tagged PowerShell installer](https://raw.githubusercontent.com/chaqchase/lla/v0.9.4-preview.2/install.ps1).
 Run it from the download directory to keep the preview off your PATH.
 
 ```powershell

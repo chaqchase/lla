@@ -2906,6 +2906,7 @@ impl FuzzyLister {
     }
 
     fn run_interactive(&self, directory: &str) -> Result<Vec<PathBuf>> {
+        let _colors = crate::theme::report::picker_colors();
         let root = PathBuf::from(directory);
         if self.explore {
             return explorer::run(self, root);

@@ -3,7 +3,7 @@ use super::render_entry_name;
 use super::FileFormatter;
 use crate::error::Result;
 use crate::plugin::PluginManager;
-use crate::theme::{self, ColorValue};
+use crate::theme;
 use crate::utils::color::{self, *};
 use crate::utils::fs_metadata;
 use colored::*;
@@ -70,7 +70,7 @@ impl TableFormatter {
     }
 
     fn get_border_color() -> Color {
-        theme::color_value_to_color(&ColorValue::Named("bright black".to_string()))
+        theme::palette::current().muted.colored()
     }
 
     fn get_header_color() -> Color {

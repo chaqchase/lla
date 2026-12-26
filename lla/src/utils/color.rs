@@ -542,7 +542,7 @@ pub struct ColorState {
 impl ColorState {
     pub fn new(args: &Args) -> Self {
         Self {
-            no_color: args.color_override == Some(false),
+            no_color: args.color_override == Some(false) || !crate::theme::report::enabled(),
         }
     }
 

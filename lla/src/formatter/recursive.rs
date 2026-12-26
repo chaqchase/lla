@@ -2,7 +2,7 @@ use super::render_entry_name;
 use super::FileFormatter;
 use crate::error::Result;
 use crate::plugin::PluginManager;
-use crate::theme::{self, ColorValue};
+use crate::theme;
 use crate::utils::color;
 use crate::utils::dates::local_time;
 use colored::*;
@@ -24,7 +24,7 @@ impl RecursiveFormatter {
         let date_str = local_time(timestamp)
             .map(|ts| ts.strftime("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "-".to_string());
-        let color = theme::color_value_to_color(&ColorValue::Named("bright black".to_string()));
+        let color = theme::palette::current().muted.colored();
         date_str.color(color)
     }
 
@@ -34,7 +34,7 @@ impl RecursiveFormatter {
     }
 
     fn get_separator_color() -> Color {
-        theme::color_value_to_color(&ColorValue::Named("bright black".to_string()))
+        theme::palette::current().muted.colored()
     }
 
     fn write_entry(

@@ -13,6 +13,7 @@ use crate::plugin::PluginManager;
 use crate::sorter::{
     sort_entries, AlphabeticalSorter, DateSorter, FileSorter, SizeSorter, SortOptions,
 };
+use crate::theme::report;
 use crate::utils::fs_metadata;
 use ignore::WalkBuilder;
 use lla_plugin_interface::proto::{DecoratedEntry, EntryMetadata};
@@ -29,6 +30,14 @@ pub struct Listing {
     pub changes: Changes,
     pub incomplete: bool,
     pub native: HashMap<String, PathBuf>,
+}
+
+fn warn(message: impl std::fmt::Display) {
+    eprintln!(
+        "{} {}",
+        report::warning("Warning:"),
+        report::plain(&message.to_string())
+    );
 }
 
 pub(super) fn query_entry(path: &Path) -> Result<DecoratedEntry> {
@@ -55,7 +64,7 @@ pub(super) fn collect(
         repos.load(root, args.since.as_deref())?
     } else if args.git_format && (!matches!(args.output_mode, OutputMode::Human) || args.watch) {
         repos.load(root, None).unwrap_or_else(|error| {
-            eprintln!("Warning: {error}");
+            warn(error);
             Changes::default()
         })
     } else {
@@ -213,7 +222,7 @@ pub(super) fn collect(
                         })
                     }
                     Err(e) => {
-                        eprintln!("Warning: could not inspect {}: {e}", p.display());
+                        warn(format_args!("could not inspect {}: {e}", p.display()));
                         incomplete.store(true, Ordering::Relaxed);
                         return None;
                     }
@@ -222,7 +231,7 @@ pub(super) fn collect(
                     match calculate_dir_size(p) {
                         Ok(size) => md.size = size,
                         Err(err) => {
-                            eprintln!("Warning: {}: {err}", p.display());
+                            warn(format_args!("{}: {err}", p.display()));
                             incomplete.store(true, Ordering::Relaxed);
                         }
                     }
@@ -328,12 +337,12 @@ pub fn walk(
             Ok(entry) => entry,
             Err(e) => {
                 incomplete.store(true, Ordering::Relaxed);
-                eprintln!("Warning: incomplete traversal: {e}");
+                warn(format_args!("incomplete traversal: {e}"));
                 continue;
             }
         };
         if let Some(error) = entry.error() {
-            eprintln!("Warning: incomplete ignore rules: {error}");
+            warn(format_args!("incomplete ignore rules: {error}"));
             incomplete.store(true, Ordering::Relaxed);
         }
         if entry.depth() == 0 && entry.path().is_dir() {
@@ -345,7 +354,9 @@ pub fn walk(
         {
             if count >= limit {
                 incomplete.store(true, Ordering::Relaxed);
-                eprintln!("Warning: truncated after {limit} files (listers.recursive.max_entries)");
+                warn(format_args!(
+                    "truncated after {limit} files (listers.recursive.max_entries)"
+                ));
                 break;
             }
             count += 1;
@@ -392,16 +403,36 @@ pub fn render(
         }
         &entries
     } else if args.changed && !args.fuzzy_format {
-        let mut text = String::new();
+        let title = match &args.since {
+            Some(reference) => format!("Changes since {}", report::plain(reference)),
+            None => "Git changes".to_string(),
+        };
+        let mut text = report::heading(title).to_string();
+        let width = report::width();
+        let status_width = if width >= 44 { 17 } else { 0 };
         for e in &listing.entries {
             if let Some(c) = listing.changes.files.get(Path::new(&e.path)) {
-                let old = c
-                    .old
-                    .as_ref()
-                    .map(|p| format!("{p} → "))
-                    .unwrap_or_default();
-                text.push_str(&format!("[{}] {old}{}\n", c.label(), e.path));
+                let status = super::changes::status_label(c.label(), status_width);
+                let path = report::path(report::plain(&e.path));
+                text.push('\n');
+                if let Some(old) = &c.old {
+                    text.push_str(&report::row_at_width(
+                        2,
+                        &[
+                            status,
+                            report::muted(report::plain(old)),
+                            report::label("→"),
+                            path,
+                        ],
+                        width,
+                    ));
+                } else {
+                    text.push_str(&report::row_at_width(2, &[status, path], width));
+                }
             }
+        }
+        if listing.entries.is_empty() {
+            text.push_str(&format!("\n  {}", report::muted("No matching changes.")));
         }
         return Ok(text);
     } else {

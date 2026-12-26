@@ -34,7 +34,7 @@ pub fn protocol() -> Protocol {
             "off" | "none" | "0" => return Protocol::Off,
             _ => {}
         }
-        if crate::theme::is_no_color() {
+        if !crate::theme::report::enabled() {
             return Protocol::Off;
         }
         detect(&var("TERM"), &var("TERM_PROGRAM"), |name| {

@@ -8,6 +8,7 @@ use crate::{
     error::{LlaError, Result},
     formatter::serializable::to_serializable,
     plugin::PluginManager,
+    theme::report,
 };
 use crossterm::{
     cursor,
@@ -78,9 +79,44 @@ impl Drop for Screen {
         let _ = terminal::disable_raw_mode();
     }
 }
+
+fn status_line(events: &[(&str, String, Option<String>)], count: usize, initial: bool) -> String {
+    let mut text = report::label(format!(
+        "{count} {}",
+        if count == 1 { "entry" } else { "entries" }
+    ))
+    .to_string();
+    if initial {
+        return text;
+    }
+    for (event, path, from) in events.iter().take(3) {
+        let label = match *event {
+            "add" => report::success("Added"),
+            "remove" => report::danger("Removed"),
+            "rename" => report::highlight("Renamed"),
+            _ => report::warning("Modified"),
+        };
+        text.push_str(&format!(" {} {label} ", report::muted("·")));
+        if let Some(from) = from {
+            text.push_str(&format!("{} → ", report::muted(report::plain(from))));
+        }
+        text.push_str(&report::path(report::plain(path)).to_string());
+    }
+    if events.len() > 3 {
+        text.push_str(&format!(
+            " {}",
+            report::muted(format!("+{} more", events.len() - 3))
+        ));
+    }
+    text
+}
+
 fn draw(text: &str, status: &str, scroll: &mut usize) -> Result<()> {
-    let (_, height) = terminal::size()?;
-    let lines = height.saturating_sub(2) as usize;
+    let (width, height) = terminal::size()?;
+    // Some pseudo-terminals don't report dimensions until the first resize.
+    let width = if width == 0 { 80 } else { usize::from(width) };
+    let height = if height == 0 { 24 } else { usize::from(height) };
+    let lines = height.saturating_sub(2);
     *scroll = (*scroll).min(text.lines().count().saturating_sub(lines));
     let mut out = io::stdout().lock();
     execute!(
@@ -88,9 +124,28 @@ fn draw(text: &str, status: &str, scroll: &mut usize) -> Result<()> {
         cursor::MoveTo(0, 0),
         terminal::Clear(terminal::ClearType::All)
     )?;
-    write!(out, "watch · ↑/↓ scroll · q quit\r\n{status}\r\n")?;
-    for row in text.lines().skip(*scroll).take(lines) {
-        write!(out, "{row}\r\n")?
+    let controls = if width >= 28 {
+        "↑/↓ scroll · q quit"
+    } else {
+        "q quit"
+    };
+    let title = format!(
+        "{} {} {}",
+        report::heading("Watch"),
+        report::muted("·"),
+        report::label(controls)
+    );
+    // Reserve two lines for controls and activity. Never scroll the screen
+    // by writing a trailing newline in the last terminal row.
+    let rows = [title.as_str(), status]
+        .into_iter()
+        .chain(text.lines().skip(*scroll))
+        .take(height);
+    for (index, row) in rows.enumerate() {
+        if index > 0 {
+            write!(out, "\r\n")?;
+        }
+        write!(out, "{}", console::truncate_str(row, width, "…"))?;
     }
     out.flush()?;
     Ok(())
@@ -175,13 +230,18 @@ pub fn run(a: &Args, c: &Config, plugins: &mut PluginManager) -> Result<()> {
         });
     if polling {
         watcher = None;
-        eprintln!("watch: polling for changes")
+        eprintln!(
+            "{} {}",
+            report::warning("Watch"),
+            report::muted("Polling for changes")
+        )
     }
     let _screen = if stream { None } else { Some(Screen::enter()?) };
     let mut initial = true;
     let mut old = Frame::new();
     let mut scroll = 0;
     let mut previous_text = String::new();
+    let mut status = String::new();
     loop {
         plugins.reset_listing_cache();
         let listing = match file_utils::collect(a, c, plugins, &mut Default::default()) {
@@ -198,17 +258,6 @@ pub fn run(a: &Args, c: &Config, plugins: &mut PluginManager) -> Result<()> {
         };
         let current = frame(&listing);
         let events = diff(&old, &current, initial);
-        let status = events
-            .iter()
-            .take(3)
-            .map(|(event, path, from)| {
-                format!(
-                    "{event} {}{path}",
-                    from.as_ref().map(|p| format!("{p} → ")).unwrap_or_default()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
         if stream {
             let by_path: BTreeMap<_, _> = listing.entries.iter().map(|e| (&e.path, e)).collect();
             for (event, path, from) in &events {
@@ -237,6 +286,7 @@ pub fn run(a: &Args, c: &Config, plugins: &mut PluginManager) -> Result<()> {
             }
             io::stdout().flush()?;
         } else if initial || !events.is_empty() {
+            status = status_line(&events, current.len(), initial);
             previous_text = file_utils::render(a, c, plugins, &listing)?;
             draw(&previous_text, &status, &mut scroll)?;
         }
@@ -300,5 +350,24 @@ pub fn run(a: &Args, c: &Config, plugins: &mut PluginManager) -> Result<()> {
             }
             return Err(LlaError::Other("Watch root disappeared".into()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_status_summarizes_initial_rows_and_sanitizes_paths() {
+        let events = [("rename", "new\nname".into(), Some("old\x1bname".into()))];
+        assert_eq!(
+            console::strip_ansi_codes(&status_line(&events, 1, true)),
+            "1 entry"
+        );
+        let styled = status_line(&events, 2, false);
+        assert_eq!(
+            console::strip_ansi_codes(&styled),
+            "2 entries · Renamed old�name → new�name"
+        );
     }
 }

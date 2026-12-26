@@ -1,7 +1,7 @@
 use crate::commands::args::{Args, InstallSelection, UpgradeCommand};
 use crate::error::{LlaError, Result};
-use crate::theme::color_value_to_color;
-use crate::utils::color::{get_theme, ColorState};
+use crate::theme::{palette, report};
+use crate::utils::color::ColorState;
 use colored::{Color, Colorize};
 use console::Term;
 #[cfg(feature = "dynamic-plugins")]
@@ -12,7 +12,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use lla_plugin_interface::manifest::{PluginManifest, PluginRuntime};
 #[cfg(feature = "dynamic-plugins")]
 use lla_plugin_interface::PLUGIN_API_VERSION;
-use lla_plugin_utils::ui::components::{BoxComponent, BoxStyle, LlaDialoguerTheme};
+use lla_plugin_utils::ui::components::{BoxComponent, BoxStyle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -316,27 +316,23 @@ impl<'a> InstallerUi<'a> {
     }
 
     fn accent_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.directory)
+        palette::current().accent.colored()
     }
 
     fn success_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.executable)
+        palette::current().success.colored()
     }
 
     fn error_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.permission_exec)
+        palette::current().danger.colored()
     }
 
     fn info_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.date)
+        palette::current().info.colored()
     }
 
     fn muted_color(&self) -> Color {
-        Color::BrightBlack
+        palette::current().muted.colored()
     }
 
     fn format_size(bytes: u64) -> String {
@@ -1783,7 +1779,7 @@ impl PluginInstaller {
         let fixed_cols = 8 + max_name_width + 2 + max_ver_width + 2 + 1 + 2;
         let desc_budget = tw.saturating_sub(fixed_cols);
 
-        let theme = LlaDialoguerTheme::default();
+        let theme = report::dialog();
         let items: Vec<String> = plugins
             .iter()
             .map(|plugin| {
@@ -1970,7 +1966,7 @@ impl PluginInstaller {
 
         ui.section("Select Plugins");
 
-        let theme = LlaDialoguerTheme::default();
+        let theme = report::dialog();
         let plugin_names: Vec<String> = plugins_info
             .iter()
             .map(|(name, version)| {

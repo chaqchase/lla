@@ -605,3 +605,138 @@ exec git "$@"
     assert_eq!(calls.matches("status --porcelain").count(), 1, "{calls}");
     assert_eq!(calls.matches("diff --name-status").count(), 1, "{calls}");
 }
+
+#[test]
+fn human_reports_have_the_same_content_with_or_without_color() {
+    let f = Fixture::new();
+    f.write("Cargo.toml", "[package]\nname='sample'\nversion='1.0.0'\n");
+    f.write("src/demo.rs", "fn main() {}\n");
+    f.write("backup/demo.rs", "fn main() { run(); }\n");
+    f.run(&[
+        "snapshot",
+        "save",
+        "src",
+        "--output",
+        "before.json",
+        "--hash",
+    ]);
+    for args in [
+        &["project"][..],
+        &["doctor"],
+        &["config"],
+        &["config", "diff", "--default"],
+        &["plugin", "search", "file_hash"],
+        &["plugin", "fields"],
+        &["jump", "--list"],
+        &["scan", "--pins"],
+        &["scan", "--history"],
+        &["scan", "--baselines"],
+        &["diff", "src", "backup", "--exact"],
+        &["snapshot", "diff", "before.json", "backup"],
+        &["doctor", "--help"],
+    ] {
+        let render = |mode: &str| {
+            let out = f
+                .cmd(&["--color", mode])
+                .args(args)
+                .env("COLUMNS", "54")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?} {out:?}");
+            out.stdout
+        };
+        let plain = render("never");
+        assert!(!plain.is_empty() && !plain.contains(&27), "{args:?}");
+        let styled = render("always");
+        assert!(styled.contains(&27), "{args:?}");
+        let stripped = strip_ansi_escapes::strip(styled).unwrap();
+        assert_eq!(
+            String::from_utf8(stripped).unwrap(),
+            String::from_utf8(plain).unwrap(),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn forced_color_does_not_decorate_data_or_shell_code() {
+    let f = Fixture::new();
+    f.write("src/one.txt", "sample");
+    f.write("Cargo.toml", "[package]\nname='example'\n");
+    for args in [
+        &["project", "--json"][..],
+        &["doctor", "--json"],
+        &["scan", "--pins", "--json"],
+        &["scan", "--history", "--json"],
+        &["scan", "--baselines", "--json"],
+        &["src", "--json"],
+        &["src", "--csv"],
+        &["src", "--ndjson"],
+        &["src", "--print0"],
+        &["shortcut", "export"],
+        &["shell-init", "bash"],
+        &["completion", "zsh"],
+    ] {
+        let out = f.cmd(&["--color=always"]).args(args).output().unwrap();
+        assert!(
+            out.status.success() && !out.stdout.contains(&27),
+            "{args:?} {out:?}"
+        );
+        if args.contains(&"--json") || args.contains(&"--ndjson") {
+            serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        } else {
+            assert_eq!(out.stdout, f.out(args).stdout, "{args:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reports_use_custom_theme_and_respect_monochrome_settings() {
+    let f = Fixture::new();
+    f.write("package.json", "{}");
+    let settings = f.home.path().join(".config/lla");
+    fs::create_dir_all(settings.join("themes")).unwrap();
+    fs::write(
+        settings.join("themes/report.toml"),
+        "name='report'\n[colors]\ndirectory='bright_magenta'\n",
+    )
+    .unwrap();
+    fs::write(settings.join("config.toml"), "theme='report'\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = f
+            .cmd(args)
+            .env_remove("NO_COLOR")
+            .env("CLICOLOR_FORCE", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for args in [
+        &["project"][..],
+        &["doctor"],
+        &["plugin", "fields"],
+        &["config"],
+        &["scan", "--pins"],
+        &["project", "--help"],
+    ] {
+        let actual = run(args);
+        assert!(actual.contains("95m"), "{args:?} {actual:?}");
+        let plain = f.cmd(args).env_remove("CLICOLOR_FORCE").output().unwrap();
+        assert!(plain.status.success() && !plain.stdout.contains(&27));
+    }
+    let invalid = f.out(&["--color=always", "--invalid-flag"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty() && invalid.stderr.contains(&27));
+    // Strip SGR sequences without losing clap's tab-indented suggestions.
+    let styled = String::from_utf8(invalid.stderr).unwrap();
+    assert_eq!(
+        console::strip_ansi_codes(&styled).as_bytes(),
+        f.out(&["--color=never", "--invalid-flag"]).stderr
+    );
+    fs::write(settings.join("config.toml"), "theme='none'\n").unwrap();
+    assert!(!run(&["doctor"]).contains('\x1b'));
+    assert!(run(&["--color=always", "doctor"]).contains('\x1b'));
+    assert!(!run(&["--no-color", "project", "--help"]).contains('\x1b'));
+}

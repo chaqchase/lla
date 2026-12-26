@@ -5,6 +5,7 @@
 use super::fuzzy::{Patch, Selection};
 use super::graphics::{self, Graphic, Protocol};
 use crate::theme::palette::{self, Tone};
+use crate::theme::report;
 use crate::utils::color::{colorize_date_relative, colorize_size};
 use colored::{ColoredString, Colorize};
 use crossbeam_channel::{Receiver, Sender};
@@ -83,12 +84,7 @@ pub fn spawn_worker(
                     let mut preview =
                         if let Some(get) = patch.as_ref().filter(|_| request.line.is_none()) {
                             Preview {
-                                lines: get(&request.path)
-                                    .0
-                                    .lines()
-                                    .take(request.height)
-                                    .map(sanitize)
-                                    .collect(),
+                                lines: patch_lines(&get(&request.path).0, request.height),
                                 request: request.clone(),
                                 graphic: None,
                             }
@@ -106,7 +102,7 @@ pub fn spawn_worker(
                     if cancelled() {
                         continue;
                     }
-                    if crate::theme::is_no_color() {
+                    if !crate::theme::report::enabled() {
                         preview.graphic = None;
                         for line in &mut preview.lines {
                             *line = console::strip_ansi_codes(line).into_owned();
@@ -126,6 +122,34 @@ pub fn spawn_worker(
             }
         }
     });
+}
+
+fn patch_lines(patch: &str, height: usize) -> Vec<String> {
+    let new_file = patch.starts_with("New file\n");
+    patch
+        .lines()
+        .take(height)
+        .enumerate()
+        .map(|(i, line)| {
+            // Apply trusted styles only after removing controls. An untracked
+            // file may itself contain lines that look like Git diff markers.
+            let clean = sanitize(line);
+            let styled = if new_file && i != 0 {
+                report::text(clean)
+            } else {
+                match clean.as_str() {
+                    "Staged" | "Working tree" | "Compared with reference" | "New file" => {
+                        report::heading(clean)
+                    }
+                    "Deleted file" | "Untracked binary file" | "Unknown Git reference" => {
+                        report::warning(clean)
+                    }
+                    _ => crate::commands::diff::patch_line(&clean),
+                }
+            };
+            styled.to_string()
+        })
+        .collect()
 }
 
 fn paint(text: &str, tone: Tone) -> ColoredString {
@@ -889,6 +913,43 @@ fn decode(color: SynColor) -> Tone {
     }
 }
 
+/// Search and finder previews use the same mapping of syntax scopes to the active theme.
+pub(crate) fn search_line(path: &Path, line: &str) -> String {
+    if !report::enabled() {
+        return line.to_owned();
+    }
+    let (set, syntax) = find_syntax(path, line);
+    if syntax.name == "Plain Text" {
+        return report::text(line).to_string();
+    }
+    let mut highlighter = HighlightLines::new(syntax, highlight_theme());
+    paint_code_line(&mut highlighter, set, line)
+}
+
+fn paint_code_line(highlighter: &mut HighlightLines<'_>, set: &SyntaxSet, clean: &str) -> String {
+    let with_newline = format!("{clean}\n");
+    match highlighter.highlight_line(&with_newline, set) {
+        Ok(ranges) => ranges
+            .into_iter()
+            .map(|(style, piece)| {
+                let piece = piece.trim_end_matches('\n');
+                let mut out = paint(piece, decode(style.foreground));
+                if style.font_style.contains(FontStyle::BOLD) {
+                    out = out.bold();
+                }
+                if style.font_style.contains(FontStyle::ITALIC) {
+                    out = out.italic();
+                }
+                if style.font_style.contains(FontStyle::UNDERLINE) {
+                    out = out.underline();
+                }
+                out.to_string()
+            })
+            .collect(),
+        Err(_) => clean.to_owned(),
+    }
+}
+
 /// `truncated` when only the start of the file was read, so the line count
 /// would be wrong.
 fn code(
@@ -946,27 +1007,7 @@ fn code(
             let body = if plain {
                 paint(&clean, ui.text).to_string()
             } else {
-                let with_newline = format!("{clean}\n");
-                match highlighter.highlight_line(&with_newline, set) {
-                    Ok(ranges) => ranges
-                        .into_iter()
-                        .map(|(style, piece)| {
-                            let piece = piece.trim_end_matches('\n');
-                            let mut out = paint(piece, decode(style.foreground));
-                            if style.font_style.contains(FontStyle::BOLD) {
-                                out = out.bold();
-                            }
-                            if style.font_style.contains(FontStyle::ITALIC) {
-                                out = out.italic();
-                            }
-                            if style.font_style.contains(FontStyle::UNDERLINE) {
-                                out = out.underline();
-                            }
-                            out.to_string()
-                        })
-                        .collect(),
-                    Err(_) => clean,
-                }
+                paint_code_line(&mut highlighter, set, &clean)
             };
             Some(format!("{number}{body}"))
         })

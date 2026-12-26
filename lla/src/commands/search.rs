@@ -4,16 +4,16 @@ use super::{
     file_utils,
     selection::Selection,
 };
+use crate::theme::report;
 use crate::{
     config::Config,
     error::{LlaError, Result},
     plugin::PluginManager,
 };
-use lla_plugin_utils::syntax::CodeHighlighter;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    io::{self, BufRead, BufReader, IsTerminal, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{atomic::AtomicBool, Arc},
@@ -47,7 +47,11 @@ impl Search {
         };
         if kind == "begin" {
             if a.output_mode == OutputMode::Human {
-                println!("\nFile: {file}")
+                println!(
+                    "\n{} {}",
+                    report::heading("File:"),
+                    report::path(report::plain(file))
+                )
             }
             return Ok(());
         }
@@ -71,19 +75,21 @@ impl Search {
             }
             return Ok(());
         }
-        let color = a.color_override.unwrap_or_else(|| {
-            io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-        });
-        let text = expand_tabs(raw, 4);
-        if color {
-            let language = Path::new(file)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("txt");
-            let highlighted = CodeHighlighter::highlight(&format!("{text}\n"), language);
-            println!("{n:4} │ {}", highlighted.trim_end_matches('\n'));
+        let text = report::plain(&expand_tabs(raw, 4));
+        let number = format!("{n:4}");
+        let gutter = report::muted("│");
+        if kind == "match" {
+            println!(
+                "{} {gutter} {}",
+                report::highlight(&number),
+                crate::lister::search_line(Path::new(file), &text)
+            );
         } else {
-            println!("{n:4} │ {text}")
+            println!(
+                "{} {gutter} {}",
+                report::muted(&number),
+                report::muted(text)
+            );
         }
         if let Some(matches) = d["submatches"].as_array().filter(|s| !s.is_empty()) {
             let mut marks = vec![' '; display_col_at(raw, raw.len(), 4) + 1];
@@ -94,8 +100,9 @@ impl Search {
                 marks[start..end].fill('^');
             }
             println!(
-                "     │ {}",
-                marks.into_iter().collect::<String>().trim_end()
+                "{} {gutter} {}",
+                " ".repeat(number.len()),
+                report::warning(marks.into_iter().collect::<String>().trim_end())
             );
         }
         Ok(())
@@ -214,7 +221,11 @@ pub fn run_search(a: &mut Args, config: &Config, plugins: &mut PluginManager) ->
                 Err(e) if a.changed && e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => {
                     incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("Warning: cannot inspect {}: {e}", p.display());
+                    eprintln!(
+                        "{} cannot inspect {}: {e}",
+                        report::warning("Warning:"),
+                        report::path(p.display())
+                    );
                     return Ok(());
                 }
             };

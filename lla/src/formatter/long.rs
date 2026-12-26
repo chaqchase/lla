@@ -173,7 +173,7 @@ impl LongFormatter {
             if metadata.is_symlink && !entry.custom_fields.contains_key("hide_symlink_target") {
                 if let Some(target) = entry.custom_fields.get("symlink_target") {
                     if entry.custom_fields.contains_key("invalid_symlink") {
-                        let broken_target = console::style(target).red().bold();
+                        let broken_target = crate::theme::report::danger(target);
                         format!("{} -> {} (broken)", base_name, broken_target)
                     } else {
                         let target_path = Path::new(target);
@@ -189,7 +189,7 @@ impl LongFormatter {
                         format!("{} -> {}", base_name, target_label)
                     }
                 } else if entry.custom_fields.contains_key("invalid_symlink") {
-                    let broken_indicator = console::style("(broken link)").red().bold();
+                    let broken_indicator = crate::theme::report::danger("(broken link)");
                     format!("{} -> {}", base_name, broken_indicator)
                 } else {
                     base_name

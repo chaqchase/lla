@@ -1,6 +1,7 @@
 use crate::config::{validate_long_date_format, Config, ShortcutCommand};
 use crate::error::{LlaError, Result};
 use crate::filter::{parse_size_range, parse_time_range, NumericRange, TimeRange};
+use crate::theme::report;
 use clap::{App, Arg, ArgGroup, ArgMatches, SubCommand, ValueHint};
 use clap_complete::Shell;
 use std::io::IsTerminal;
@@ -1116,7 +1117,7 @@ impl Args {
                     .get_subcommands()
                     .any(|c| c.get_name() == potential_shortcut)
                 {
-                    eprintln!("note: shortcut {potential_shortcut} shadows a command. Use lla --builtin {potential_shortcut} to reach it.");
+                    eprintln!("{} shortcut {potential_shortcut} shadows a command. Use lla --builtin {potential_shortcut} to reach it.", report::warning("note:"));
                 }
                 return Ok(Self {
                     changed: false,
@@ -1208,7 +1209,12 @@ impl Args {
             }
         }
 
-        let matches = Self::build_cli(config).get_matches();
+        // Clap finishes help and usage errors before a normal Args exists.
+        // Keep its generated layout, flags, exit codes and destination stream.
+        let matches = Self::build_cli(config)
+            .color(clap::ColorChoice::Never)
+            .try_get_matches()
+            .unwrap_or_else(|error| report::cli_exit(error, &args, &config.theme));
         if let Some(name) = matches.subcommand_name() {
             if args.get(1).map(String::as_str) == Some(name) {
                 warn_if_shadowing_path(name, "command");
@@ -1842,7 +1848,8 @@ impl Args {
 fn warn_if_shadowing_path(name: &str, kind: &str) {
     if std::path::Path::new(name).symlink_metadata().is_ok() && std::io::stderr().is_terminal() {
         eprintln!(
-            "note: running the `{name}` {kind}; to list the path instead, run `lla ./{name}`"
+            "{} running the `{name}` {kind}. To list the path, run `lla ./{name}`",
+            report::warning("note:")
         );
     }
 }

@@ -8,6 +8,8 @@ use super::{
     ScanOptions,
 };
 use crate::error::{LlaError, Result};
+use crate::theme::report as ui;
+use colored::ColoredString;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -372,32 +374,45 @@ pub(super) fn manage(root: &Path, clear: bool, as_json: bool) -> Result<()> {
         if as_json {
             println!("{}", serde_json::json!({"cleared":removed}));
         } else {
-            println!("Cleared {removed} managed usage baselines.");
+            println!(
+                "{}",
+                ui::success(format!("Cleared {removed} managed usage baselines."))
+            );
         }
     } else {
         let mut result = Vec::new();
-        for (id, path) in managed(root)? {
-            let data = Baseline::from_file(&path)?;
-            let roots: Vec<_> = data.volumes.keys().collect();
-            if !as_json {
+        let files = managed(root)?;
+        if !as_json {
+            println!("{}", ui::heading("Usage baselines"));
+            if files.is_empty() {
                 println!(
-                    "{}  {}  {}  {}",
-                    id,
-                    data.captured,
-                    format::size(data.scanned_bytes),
-                    roots
-                        .iter()
-                        .map(|p| format::visible(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "  {}",
+                    ui::muted("No managed baselines. Use lla scan --remember to save one.")
                 );
             }
-            result.push(serde_json::json!({"id":id,"captured":data.captured,"roots":roots,"bytes":data.scanned_bytes,"incomplete":data.incomplete()}));
+        }
+        for (id, path) in files {
+            let data = Baseline::from_file(&path)?;
+            let roots: Vec<_> = data.volumes.keys().collect();
+            if as_json {
+                result.push(serde_json::json!({"id":id,"captured":data.captured,"roots":roots,"bytes":data.scanned_bytes,"incomplete":data.incomplete()}));
+            } else {
+                let mut header = vec![
+                    ui::highlight(id),
+                    ui::text(ui::timestamp(data.captured)),
+                    ui::label(format::size(data.scanned_bytes)),
+                ];
+                if data.incomplete() {
+                    header.push(ui::warning("Incomplete"));
+                }
+                println!("{}", ui::row(2, &header));
+                for root in roots {
+                    println!("    {}", ui::path(format::visible(root)));
+                }
+            }
         }
         if as_json {
             println!("{}", serde_json::Value::Array(result));
-        } else if result.is_empty() {
-            println!("No managed baselines. Use lla scan --remember to save one.");
         }
     }
     Ok(())
@@ -437,32 +452,72 @@ pub(super) fn process(
     })
 }
 
-fn signed(n: Option<i64>) -> String {
-    n.map_or_else(
-        || "unknown".into(),
-        |n| {
-            format!(
-                "{}{}",
-                if n < 0 { "−" } else { "+" },
-                format::size(n.unsigned_abs())
-            )
-        },
+fn signed(delta: Option<i64>, width: usize) -> ColoredString {
+    match delta {
+        None => ui::warning(format!("{:>width$}", "unknown")),
+        Some(0) => ui::muted(format!("{:>width$}", "0 B")),
+        Some(n) => {
+            let sign = if n < 0 { "−" } else { "+" };
+            let value = format!("{sign}{}", format::size(n.unsigned_abs()));
+            let amount = format!("{value:>width$}");
+            if n < 0 {
+                ui::success(amount)
+            } else {
+                ui::warning(amount)
+            }
+        }
+    }
+}
+
+fn change_row(item: &Change, path: ColoredString, indent: usize) -> String {
+    ui::row(
+        indent,
+        &[
+            signed(item.delta, 10),
+            ui::label(format!("{:<7}", item.state)),
+            path,
+        ],
     )
 }
 
 impl Results {
     pub fn print(&self, top: usize) {
         if let Some(path) = &self.saved {
-            println!("Saved usage baseline to {}", format::visible(path));
+            println!(
+                "{}",
+                ui::row(
+                    0,
+                    &[
+                        ui::success("Saved usage baseline to"),
+                        ui::path(format::visible(path))
+                    ]
+                )
+            );
         }
         if let Some(id) = &self.baseline_id {
-            println!("Saved usage baseline {id}");
+            println!(
+                "{}",
+                ui::row(0, &[ui::success("Saved usage baseline"), ui::highlight(id)])
+            );
         }
         if let Some(diff) = &self.comparison {
-            println!("\nUsage change since {}  {}", diff.from, signed(diff.delta));
+            println!(
+                "\n{}",
+                ui::row(
+                    0,
+                    &[
+                        ui::heading("Usage change since"),
+                        ui::text(ui::timestamp(diff.from)),
+                        signed(diff.delta, 0)
+                    ]
+                )
+            );
             if diff.delta.is_none() {
                 println!(
-                    "Incomplete coverage. Unknown changes are excluded from growth estimates."
+                    "  {}",
+                    ui::warning(
+                        "Incomplete coverage. Unknown changes are excluded from growth estimates."
+                    )
                 );
             }
             for (title, items) in [
@@ -473,14 +528,20 @@ impl Results {
                 if items.is_empty() {
                     continue;
                 }
-                println!("{title}");
+                println!("\n{}", ui::heading(title));
                 for item in items.iter().take(top) {
-                    println!(
-                        "  {:>12}  {:<8}  {}",
-                        signed(item.delta),
-                        item.state,
-                        format::visible(&item.path)
-                    );
+                    let name = if title == "Categories" {
+                        let key = format::visible(&item.path);
+                        ui::text(
+                            Category::ALL
+                                .iter()
+                                .find(|c| c.key() == key)
+                                .map_or(key.as_str(), |c| c.label()),
+                        )
+                    } else {
+                        ui::path(format::visible(&item.path))
+                    };
+                    println!("{}", change_row(item, name, 2));
                     if title == "Projects" {
                         for nested in diff
                             .folders
@@ -491,12 +552,7 @@ impl Results {
                             .take(3)
                         {
                             let rel = nested.path.strip_prefix(&item.path).unwrap_or(&nested.path);
-                            println!(
-                                "      {:>12}  {:<8}  {}",
-                                signed(nested.delta),
-                                nested.state,
-                                format::visible(rel)
-                            );
+                            println!("{}", change_row(nested, ui::path(format::visible(rel)), 6));
                         }
                     }
                 }
@@ -509,6 +565,14 @@ impl Results {
 mod tests {
     use super::*;
     use crate::scan::{model, rules::Rules, walk};
+
+    #[test]
+    fn usage_deltas_remain_distinct_in_plain_text() {
+        assert_eq!(signed(None, 0).trim(), "unknown");
+        assert_eq!(signed(Some(0), 0).trim(), "0 B");
+        assert_eq!(signed(Some(65_536), 0).trim(), "+65.5 kB");
+        assert_eq!(signed(Some(-65_536), 0).trim(), "−65.5 kB");
+    }
 
     fn capture(root: &Path) -> Baseline {
         let node = walk::scan(root, &walk::Progress::default());

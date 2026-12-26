@@ -17,7 +17,7 @@ def capture(directory, binary, website):
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
                XDG_CACHE_HOME=str(home/'.cache'), XDG_CONFIG_HOME=str(home/'.config'),
                XDG_DATA_HOME=str(home/'.local'), NO_COLOR='1', GIT_CONFIG_NOSYSTEM='1',
-               LC_ALL='C')
+               LC_ALL='C', SHELL='/bin/zsh', COLUMNS='96')
     output = ['---', 'title: "Terminal walkthrough"', 'order: 9',
               'description: "See the CLI on a small Rust project with an unstaged edit."',
               'published: true', '---', '',
@@ -74,16 +74,16 @@ def capture(directory, binary, website):
     show("src --search TODO -f .rs", 'Check the first match', 'TODO')
     terminal("--changed -F","Preview the patch","Working tree")
     terminal("--explore src","Browse a folder","main.rs")
-    show("project", 'Inspect the project', 'rust')
-    show("doctor", 'Check this installation', 'config.global', 5)
-    show("plugin fields", 'Discover typed fields', 'activity_commits', 3)
+    show("project", 'Inspect the project', 'Rust', 10)
+    show("doctor", 'Check this installation', 'Global settings', 11)
+    show("plugin fields", 'Discover typed fields', 'activity_commits', 4)
     run(binary, "jump", "--add","src")
-    show("jump --list", 'Look up recent folders', 'demo', 3)
+    show("jump --list", 'Look up recent folders', 'demo', 7)
     show("jump src", "Jump to a unique bookmark", "demo/src")
-    show("snapshot save src --hash --output before.json", 'Save an inventory', 'Saved')
+    show("snapshot save src --hash --output before.json", 'Save an inventory', 'Snapshot saved', 9)
     src.write_text('// TODO check host\nfn main() {}\n')
     output.extend(['After changing `port` to `host`, the size is unchanged.', ''])
-    show("snapshot diff before.json src", 'Check equal-sized edits', 'content')
+    show("snapshot diff before.json src", 'Check equal-sized edits', 'content', 13)
     run(binary, 'scan','src','--save','usage.json','--report')
     (project/'src/new.rs').write_bytes(b'x'*65536)
     output.extend(['After `lla scan src --save usage.json --report`, a new file increases disk use.', ''])

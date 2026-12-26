@@ -202,7 +202,10 @@ pub(crate) fn recover(root: &Path) -> Result<()> {
     if root.join(JOURNAL).join(STATE).try_exists()? {
         let _guard = lock(root)?;
         rollback(root)?;
-        eprintln!("Recovered an interrupted plugin update.");
+        eprintln!(
+            "{}",
+            crate::theme::report::success("Recovered an interrupted plugin update.")
+        );
     }
     Ok(())
 }

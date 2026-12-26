@@ -85,8 +85,12 @@ pub fn percent(part: u64, whole: u64) -> String {
 
 /// Render controls and direction overrides literally in terminal paths.
 pub fn visible(path: &Path) -> String {
+    visible_text(&path.to_string_lossy())
+}
+
+pub(super) fn visible_text(text: &str) -> String {
     let mut value = String::new();
-    for ch in path.to_string_lossy().chars() {
+    for ch in text.chars() {
         if ch.is_control() || matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
             value.extend(ch.escape_default());
         } else {

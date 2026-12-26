@@ -21,6 +21,7 @@ use config::Config;
 use error::{LlaError, Result};
 use plugin::{PluginManager, DYNAMIC_PLUGINS_AVAILABLE, DYNAMIC_PLUGINS_UNAVAILABLE};
 use std::collections::HashSet;
+use theme::report;
 use utils::color::set_theme;
 
 fn main() {
@@ -59,10 +60,7 @@ fn run() -> Result<bool> {
     set_theme(config.get_theme());
 
     let mut args = Args::parse(&config)?;
-    theme::set_no_color(args.color_override == Some(false));
-    if let Some(enabled) = args.color_override {
-        colored::control::set_override(enabled);
-    }
+    report::configure(args.color_override, &config.theme);
     if args.command.is_none() {
         restore_default_sigpipe();
     }
@@ -84,7 +82,7 @@ fn run() -> Result<bool> {
         return handle_command(&args, &mut config, &mut plugin_manager, config_error).map(|_| true);
     }
     if let Some(error) = config_error {
-        eprintln!("Warning: {error}");
+        eprintln!("{} {error}", report::warning("Warning:"));
     }
     if !DYNAMIC_PLUGINS_AVAILABLE
         && (!args.enable_plugin.is_empty()
@@ -114,8 +112,6 @@ fn with_path(error: LlaError, args: &Args) -> LlaError {
 }
 
 fn print_error(error: &LlaError) {
-    use colored::Colorize;
-
     let error_type = match error {
         LlaError::Io(_) => "IO Error",
         LlaError::Parse(_) => "Parse Error",
@@ -126,13 +122,13 @@ fn print_error(error: &LlaError) {
     };
 
     eprintln!();
-    eprintln!("{} {}", "✗".bright_red(), error_type.bright_red().bold());
+    eprintln!("{}", report::danger(format!("✗ {error_type}")));
     eprintln!();
 
     // Print the error message with proper indentation for multiline messages
     let message = error.to_string();
     for line in message.lines() {
-        eprintln!("  {}", line);
+        eprintln!("  {}", report::text(report::plain(line)));
     }
     eprintln!();
 }
