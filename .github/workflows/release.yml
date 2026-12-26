@@ -176,7 +176,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact_name: lla-macos-amd64
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: lla-macos-arm64
           - os: windows-latest
@@ -336,7 +336,7 @@ jobs:
             target: x86_64-apple-darwin
             os_label: macos
             arch_label: amd64
-          - runner: macos-15
+          - runner: macos-latest
             target: aarch64-apple-darwin
             os_label: macos
             arch_label: arm64
