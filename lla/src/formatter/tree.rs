@@ -1,7 +1,7 @@
 use super::{render_entry_name, FileFormatter};
 use crate::error::Result;
 use crate::plugin::PluginManager;
-use colored::Colorize;
+use crate::theme::report;
 use lla_plugin_interface::proto::DecoratedEntry;
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,9 +20,9 @@ struct Connectors {
 impl Connectors {
     fn new() -> Self {
         Self {
-            branch: "├── ".bright_black().to_string(),
-            last_branch: "└── ".bright_black().to_string(),
-            pipe: "│   ".bright_black().to_string(),
+            branch: report::muted("├── ").to_string(),
+            last_branch: report::muted("└── ").to_string(),
+            pipe: report::muted("│   ").to_string(),
             space: "    ",
         }
     }
@@ -116,7 +116,13 @@ impl FileFormatter for TreeFormatter {
         let names: Vec<String> = files
             .iter()
             .map(|entry| {
-                let name = render_entry_name(entry, self.show_icons);
+                let mut name = render_entry_name(entry, self.show_icons);
+                if let Some(change) = entry.custom_fields.get("change_status") {
+                    name = format!(
+                        "{}  {name}",
+                        crate::commands::changes::status_label(change, 0)
+                    );
+                }
                 let fields = plugin_manager.format_fields(entry, "tree").join(" ");
                 if fields.is_empty() {
                     name

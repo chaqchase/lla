@@ -2,6 +2,7 @@ use colored::Colorize;
 use dialoguer::MultiSelect;
 use lazy_static::lazy_static;
 use lla_plugin_sdk::{interface::proto, ActionArguments, Plugin};
+use lla_plugin_utils::transfer::{self, Mode};
 use lla_plugin_utils::{
     config::PluginConfig,
     run_cli_action,
@@ -228,7 +229,9 @@ impl FileMoverPlugin {
         }
 
         for &idx in &selections {
-            plugin.clipboard.add(entries[idx].clone());
+            plugin
+                .clipboard
+                .add(transfer::resolve(&entries[idx]).map_err(|e| e.to_string())?);
         }
 
         plugin.clipboard.save()?;
@@ -243,74 +246,52 @@ impl FileMoverPlugin {
     }
 
     fn move_all_action(args: &[String]) -> Result<(), String> {
-        let mut plugin = Self::new();
-        let items = plugin.clipboard.get_items().clone();
-
-        if items.is_empty() {
-            println!("{} Clipboard is empty", "Info:".bright_blue());
-            return Ok(());
-        }
-
-        let target_dir = Self::get_directory(args.first().map(|s| s.as_str()))?;
-
-        for path in items {
-            let new_path = target_dir.join(path.file_name().ok_or("Invalid file name")?);
-            fs::rename(&path, &new_path)
-                .map_err(|e| format!("Failed to move {}: {}", path.display(), e))?;
-        }
-
-        plugin.clipboard.clear();
-        plugin.clipboard.save()?;
-
-        println!(
-            "{} Moved all items to {}",
-            "Success:".bright_green(),
-            target_dir.display()
-        );
-        Ok(())
+        Self::transfer_items(args, false)
     }
 
     fn move_partial_action(args: &[String]) -> Result<(), String> {
+        Self::transfer_items(args, true)
+    }
+
+    fn transfer_items(args: &[String], partial: bool) -> Result<(), String> {
         let mut plugin = Self::new();
-        let items: Vec<PathBuf> = plugin.clipboard.get_items().iter().cloned().collect();
-
+        let mut items = plugin
+            .clipboard
+            .get_items()
+            .iter()
+            .map(|p| transfer::resolve(p).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
         if items.is_empty() {
-            println!("{} Clipboard is empty", "Info:".bright_blue());
+            println!("Clipboard is empty");
             return Ok(());
         }
-
-        let item_strings: Vec<String> = items.iter().map(|p| p.display().to_string()).collect();
-
-        let theme = LlaDialoguerTheme::default();
-        let selections = MultiSelect::with_theme(&theme)
-            .with_prompt("Select items to move")
-            .items(&item_strings)
-            .interact()
-            .map_err(|e| format!("Failed to show selector: {}", e))?;
-
-        if selections.is_empty() {
-            println!("{} No items selected", "Info:".bright_blue());
-            return Ok(());
+        items.sort();
+        if partial {
+            let choices = items.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>();
+            let selected = MultiSelect::with_theme(&LlaDialoguerTheme::default())
+                .with_prompt("Select items to move")
+                .items(&choices)
+                .interact()
+                .map_err(|e| e.to_string())?;
+            items = selected.iter().map(|i| items[*i].clone()).collect();
         }
-
-        let target_dir = Self::get_directory(args.first().map(|s| s.as_str()))?;
-
-        for &idx in &selections {
-            let path = &items[idx];
-            let new_path = target_dir.join(path.file_name().ok_or("Invalid file name")?);
-            fs::rename(path, &new_path)
-                .map_err(|e| format!("Failed to move {}: {}", path.display(), e))?;
-            plugin.clipboard.remove(path);
-        }
-
-        plugin.clipboard.save()?;
-
-        println!(
-            "{} Moved {} items to {}",
-            "Success:".bright_green(),
-            selections.len(),
-            target_dir.display()
-        );
+        let dir = Self::get_directory(args.first().map(String::as_str))?;
+        let pairs = transfer::unique_sources(items)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|src| {
+                let dest = dir.join(src.file_name().expect("resolved name"));
+                (src, dest)
+            })
+            .collect();
+        let count = transfer::interactive(pairs, Mode::Move, |source, _| {
+            plugin
+                .clipboard
+                .items
+                .retain(|path| !transfer::resolve(path).is_ok_and(|p| p.starts_with(source)));
+            plugin.clipboard.save()
+        })?;
+        println!("Completed {count} transfers");
         Ok(())
     }
 

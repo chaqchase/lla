@@ -8,6 +8,7 @@ use walkdir::WalkDir;
 pub struct RecursiveLister {
     config: Config,
     skip_hidden: bool,
+    pub incomplete: std::sync::atomic::AtomicBool,
 }
 
 impl RecursiveLister {
@@ -17,6 +18,7 @@ impl RecursiveLister {
         Self {
             config,
             skip_hidden,
+            incomplete: Default::default(),
         }
     }
 }
@@ -94,7 +96,18 @@ impl FileLister for RecursiveLister {
         while let Some(entry) = walker.next() {
             // Unreadable subdirectories are skipped rather than aborting the
             // whole listing.
-            let Ok(entry) = entry else { continue };
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    if e.depth() == 0 {
+                        return Err(std::io::Error::other(e).into());
+                    }
+                    eprintln!("Warning: incomplete traversal: {e}");
+                    self.incomplete
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+            };
             let is_dir = entry.file_type().is_dir();
 
             if entry.depth() > 0 {
@@ -114,6 +127,9 @@ impl FileLister for RecursiveLister {
 
             if !is_dir {
                 if file_count >= max_files {
+                    self.incomplete
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("Warning: truncated after {max_files} files (listers.recursive.max_entries)");
                     break;
                 }
                 file_count += 1;

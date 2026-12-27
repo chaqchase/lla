@@ -47,7 +47,9 @@ grep -q 'example.txt' "$fixture_dir/listing.json"
 "$binary" "$fixture_dir/files" --csv >"$fixture_dir/listing.csv" 2>"$fixture_dir/csv.stderr"
 [[ ! -s "$fixture_dir/csv.stderr" ]]
 grep -q 'example.txt' "$fixture_dir/listing.csv"
-"$binary" "$fixture_dir/files" --filter '*.txt' >/dev/null
+"$binary" "$fixture_dir/files" --filter 'glob:*.txt' --print0 >"$fixture_dir/filtered"
+printf '%s\0' "$fixture_dir/files/example.txt" >"$fixture_dir/expected"
+cmp "$fixture_dir/expected" "$fixture_dir/filtered"
 "$binary" "$fixture_dir/files" --search needle >"$fixture_dir/search.txt"
 grep -q 'needle' "$fixture_dir/search.txt"
 "$binary" "$fixture_dir/example.tar.gz" --long >"$fixture_dir/archive.txt"
@@ -59,4 +61,16 @@ grep -q 'example.txt' "$fixture_dir/archive.txt"
 "$binary" plugin doctor >"$fixture_dir/plugin-doctor.txt"
 grep -q 'Plugin Platform v3 diagnostics' "$fixture_dir/plugin-doctor.txt"
 
-echo "Static musl + Wasmtime smoke tests passed"
+# Check multi-root framing, exact comparisons and local inspection without network access.
+"$binary" "$fixture_dir/files" "$fixture_dir/files/subdir" --csv >"$fixture_dir/multiple.csv"
+[[ "$(grep -c '^path,' "$fixture_dir/multiple.csv")" == 1 ]]
+"$binary" snapshot save "$fixture_dir/files" --hash --output "$fixture_dir/inventory.json" >/dev/null
+printf 'needle in a haystacK\n' >"$fixture_dir/files/example.txt"
+"$binary" snapshot diff "$fixture_dir/inventory.json" "$fixture_dir/files" --json | grep -q '"content"'
+"$binary" project "$fixture_dir/files" --json | grep -q '"ecosystems"'
+"$binary" doctor --json >"$fixture_dir/doctor.json"
+grep -q 'config.global' "$fixture_dir/doctor.json"
+grep -q 'native false' "$fixture_dir/doctor.json"
+"$binary" plugin search file_hash >"$fixture_dir/catalog.txt"
+grep -q 'unavailable on static musl' "$fixture_dir/catalog.txt"
+echo "Static musl CLI smoke tests passed"

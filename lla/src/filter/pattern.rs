@@ -9,15 +9,18 @@ pub struct PatternFilter {
 
 impl PatternFilter {
     pub fn new(pattern: String) -> Self {
-        let patterns: Vec<String> = if pattern.contains(',') {
-            pattern
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            vec![pattern]
-        };
+        let patterns: Vec<String> =
+            if pattern.starts_with('"') && pattern.ends_with('"') && pattern.len() >= 2 {
+                vec![pattern[1..pattern.len() - 1].to_owned()]
+            } else if pattern.contains(',') {
+                pattern
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                vec![pattern]
+            };
 
         let match_all = patterns.iter().any(|p| p.starts_with('+'));
         let patterns = patterns

@@ -151,7 +151,31 @@ lla Cargo.toml -l
 lla src/main.rs --json
 ```
 
+## Watch and review
+
+`lla --changed -t` keeps the parent path of each change. `lla --changed -F` shows patches. `lla --watch -G` refreshes the Git view. Press q to leave watch mode. Use `lla --color always -l | less -R` to keep colors in a pager.
+
+## Report colors and layout
+
+Human-readable reports use the active theme for headings, paths, values and
+status indicators. Narrow windows stack fields when they cannot fit side by side.
+Warnings and failures have text labels or symbols so they remain clear without color.
+
+```bash
+lla project
+lla --no-color doctor
+lla --color always plugin fields | less -R
+```
+
+Put color flags before the command name. With automatic color selection, redirected
+text stays plain. Use `NO_COLOR=1` or set `theme = "none"` for monochrome output.
+An explicit `--color always` can override these preferences. JSON, NDJSON, CSV,
+NUL-delimited paths, generated shell code and paths piped from the picker stay
+free of display styling.
+
 ## Compare files and directories
+
+Directory comparisons normally check paths and sizes. Run `lla diff src backup --exact` to compare equal-sized content as well.
 
 The `diff` command compares two local paths or one path against a Git reference:
 
@@ -176,7 +200,7 @@ dumped to the terminal.
 | `--color auto\|always\|never` | Detect color support (default), force ANSI colors, or disable colors. |
 | `--no-color` | Same as `--color never`. |
 | `--permission-format <format>` | Use `symbolic`, `octal`, `binary`, `verbose`, or `compact`. |
-| `--date-format <format>` | Use a Chrono strftime format for long-view dates. |
+| `--date-format <format>` | Use a strftime format for long-view dates. |
 
 Preview tools such as fzf capture output through a pipe, so listings are
 plain by default. Add `--color always` to the preview command to keep colors.

@@ -17,9 +17,9 @@ fi
 version="${version#v}"
 tag="v${version}"
 
-validate_semver_tag "$tag"
+channel="$(release_channel "$tag")"
 
-if grep -Eq "^## \\[$version\\]" CHANGELOG.md; then
+if grep -Fq "## [$version]" CHANGELOG.md; then
   log_error "CHANGELOG.md already has a section for $version"
   exit 1
 fi
@@ -63,7 +63,10 @@ done < <(find plugins -mindepth 2 -maxdepth 2 -name plugin.toml | sort)
 tmp_changelog="$(mktemp)"
 today="$(date +%F)"
 
-if grep -Eq '^## \[Unreleased\]' CHANGELOG.md; then
+if [[ "$channel" == preview ]] && grep -Eq '^## \[Unreleased\]' CHANGELOG.md; then
+  # The reviewed Git tag freezes these notes. Stable preparation will promote them.
+  cp CHANGELOG.md "$tmp_changelog"
+elif grep -Eq '^## \[Unreleased\]' CHANGELOG.md; then
   awk \
     -v version="$version" \
     -v today="$today" '
@@ -87,15 +90,18 @@ if grep -Eq '^## \[Unreleased\]' CHANGELOG.md; then
       }
     ' CHANGELOG.md > "$tmp_changelog"
 elif [[ -n "$changelog" ]]; then
+  heading="## [$version] - $today"
+  if [[ "$channel" == preview ]]; then
+    heading="## [Unreleased]"
+  fi
   changelog_file="$(mktemp)"
   printf '%s\n' "$changelog" > "$changelog_file"
 
   awk \
-    -v version="$version" \
-    -v today="$today" \
+    -v heading="$heading" \
     -v changelog_file="$changelog_file" '
       /^## \[/ && inserted == 0 {
-        print "## [" version "] - " today
+        print heading
         print ""
         while ((getline line < changelog_file) > 0) {
           print line
@@ -108,7 +114,7 @@ elif [[ -n "$changelog" ]]; then
       END {
         if (inserted == 0) {
           print ""
-          print "## [" version "] - " today
+          print heading
           print ""
           while ((getline line < changelog_file) > 0) {
             print line

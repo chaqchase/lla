@@ -2,6 +2,7 @@ name: Update Proto Bindings
 
 on:
   push:
+    branches: [main]
     paths:
       - "interface/src/plugin.proto"
   workflow_dispatch:
@@ -18,36 +19,27 @@ jobs:
           version: "35.1"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.71.0
+      - name: Use the repository Rust toolchain
+        run: rustup show active-toolchain
 
-      - name: Cache cargo dependencies
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
 
       - name: Generate Proto Bindings
-        run: cargo build -p lla_plugin_interface --features regenerate-protobuf
+        run: cargo build --locked -p lla_plugin_interface --features regenerate-protobuf
 
       - name: Check for changes
         id: git-check
         run: |
-          git diff --quiet || echo "changes=true" >> $GITHUB_OUTPUT
+          git diff --quiet -- interface/src/generated/mod.rs || echo "changes=true" >> "$GITHUB_OUTPUT"
 
       - name: Create Pull Request
         if: steps.git-check.outputs.changes == 'true'
-        uses: peter-evans/create-pull-request@v5
+        uses: peter-evans/create-pull-request@v7
         with:
           commit-message: "chore: update generated protobuf bindings"
-          title: "Update Generated Protobuf Bindings"
+          title: "chore: update generated protobuf bindings"
+          add-paths: interface/src/generated/mod.rs
           body: |
             Auto-generated PR to update protobuf bindings.
 

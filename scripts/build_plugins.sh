@@ -100,10 +100,10 @@ NATIVE_PLUGIN_CRATES=()
 WASM_PLUGIN_CRATES=()
 for f in plugins/*/Cargo.toml; do
   if [[ -f "$f" ]]; then
-    name=$(awk -F ' = ' '/^name *=/ {gsub(/"/, "", $2); print $2; exit}' "$f" || true)
+    name=$(awk -F ' = ' '/^name *=/ {gsub(/["\r]/, "", $2); print $2; exit}' "$f" || true)
     if [[ -n "$name" ]]; then
       PLUGIN_CRATES+=("$name")
-      runtime=$(awk -F ' = ' '/^runtime *=/ {gsub(/"/, "", $2); print $2; exit}' "plugins/$name/plugin.toml" || true)
+      runtime=$(awk -F ' = ' '/^runtime *=/ {gsub(/["\r]/, "", $2); print $2; exit}' "plugins/$name/plugin.toml" || true)
       case "$runtime" in
         native|"") NATIVE_PLUGIN_CRATES+=("$name") ;;
         wasm-component) WASM_PLUGIN_CRATES+=("$name") ;;
@@ -141,20 +141,20 @@ if [[ ${#NATIVE_PLUGIN_CRATES[@]} -eq 0 ]]; then
   echo "No native plugins to build"
 elif [[ -n "$GLIBC_VERSION" ]]; then
   BUILD_TARGET="${TARGET_TRIPLE}.${GLIBC_VERSION}"
-  echo "Running: cargo zigbuild --release --target $BUILD_TARGET ${BUILD_PKGS[*]}"
-  cargo zigbuild --release --target "$BUILD_TARGET" "${BUILD_PKGS[@]}"
+  echo "Running: cargo zigbuild --locked --release --target $BUILD_TARGET ${BUILD_PKGS[*]}"
+  cargo zigbuild --locked --release --target "$BUILD_TARGET" "${BUILD_PKGS[@]}"
 elif [[ "$OS_LABEL" == "macos" ]]; then
   # rustc's Mach-O stripping can produce malformed LINKEDIT string pools for
   # some cdylibs. Keep plugin symbols intact; the CLI binary remains stripped.
-  echo "Running: CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target $TARGET_TRIPLE ${BUILD_PKGS[*]}"
-  CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --target "$TARGET_TRIPLE" "${BUILD_PKGS[@]}"
+  echo "Running: CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --target $TARGET_TRIPLE ${BUILD_PKGS[*]}"
+  CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --target "$TARGET_TRIPLE" "${BUILD_PKGS[@]}"
 elif [[ "$OS_LABEL" == "windows" ]]; then
-  echo "Running: RUSTFLAGS=-C target-feature=+crt-static cargo build --release --target $TARGET_TRIPLE ${BUILD_PKGS[*]}"
+  echo "Running: RUSTFLAGS=-C target-feature=+crt-static cargo build --locked --release --target $TARGET_TRIPLE ${BUILD_PKGS[*]}"
   RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static" \
-    cargo build --release --target "$TARGET_TRIPLE" "${BUILD_PKGS[@]}"
+    cargo build --locked --release --target "$TARGET_TRIPLE" "${BUILD_PKGS[@]}"
 else
-  echo "Running: cargo build --release --target $TARGET_TRIPLE ${BUILD_PKGS[*]}"
-  cargo build --release --target "$TARGET_TRIPLE" "${BUILD_PKGS[@]}"
+  echo "Running: cargo build --locked --release --target $TARGET_TRIPLE ${BUILD_PKGS[*]}"
+  cargo build --locked --release --target "$TARGET_TRIPLE" "${BUILD_PKGS[@]}"
 fi
 
 if [[ ${#WASM_PLUGIN_CRATES[@]} -gt 0 ]]; then
@@ -165,15 +165,15 @@ if [[ ${#WASM_PLUGIN_CRATES[@]} -gt 0 ]]; then
   for crate in "${WASM_PLUGIN_CRATES[@]}"; do
     WASM_BUILD_PKGS+=( -p "$crate" )
   done
-  RUSTC="$WASM_RUSTC" rustup run stable cargo build --release --target wasm32-wasip2 "${WASM_BUILD_PKGS[@]}"
+  RUSTC="$WASM_RUSTC" rustup run stable cargo build --locked --release --target wasm32-wasip2 "${WASM_BUILD_PKGS[@]}"
 fi
 
 # Package each plugin as a v3 directory containing its manifest and native entrypoint.
 for crate in "${PLUGIN_CRATES[@]}"; do
   # Cargo turns '-' into '_' in library filenames (e.g. my-plugin -> libmy_plugin.so)
   artifact_name="${crate//-/_}"
-  runtime=$(awk -F ' = ' '/^runtime *=/ {gsub(/"/, "", $2); print $2; exit}' "plugins/$crate/plugin.toml" || true)
-  entrypoint=$(awk -F ' = ' '/^entrypoint *=/ {gsub(/"/, "", $2); print $2; exit}' "plugins/$crate/plugin.toml" || true)
+  runtime=$(awk -F ' = ' '/^runtime *=/ {gsub(/["\r]/, "", $2); print $2; exit}' "plugins/$crate/plugin.toml" || true)
+  entrypoint=$(awk -F ' = ' '/^entrypoint *=/ {gsub(/["\r]/, "", $2); print $2; exit}' "plugins/$crate/plugin.toml" || true)
   if [[ "$runtime" == "wasm-component" ]]; then
     SRC="target/wasm32-wasip2/release/$entrypoint"
   elif [[ "$DL_EXT" == "dll" ]]; then
@@ -209,7 +209,7 @@ done
 # Create archive per-OS format
 if [[ "$OS_LABEL" != "windows" ]]; then
   rm -f "$ARCHIVE_TGZ"
-  tar -C "$STAGING_DIR" -czf "$ARCHIVE_TGZ" .
+  COPYFILE_DISABLE=1 tar -C "$STAGING_DIR" -czf "$ARCHIVE_TGZ" .
   echo "Created archive: $ARCHIVE_TGZ"
 fi
 

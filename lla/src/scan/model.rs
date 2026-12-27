@@ -45,6 +45,26 @@ impl Scan {
         self.roots.iter().map(|(_, node)| node.unreadable).sum()
     }
 
+    /// A stale dependency folder in an active project may still be in use.
+    /// Only flag it if both the artifact and project have complete, old timestamps.
+    pub fn inactivity(&self, path: &Path, now: i64) -> Option<&'static str> {
+        let project = self.locate(path.parent()?)?;
+        if !project.project
+            || project.unreadable > 0
+            || project.newest <= 0
+            || now - project.newest <= STALE_AFTER
+        {
+            return None;
+        }
+        let item = self.locate(path)?;
+        (item.tag != 0 && item.newest > 0 && !item.uncertain && !item.contains_repository)
+            .then_some("project and environment unchanged for over 90 days")
+    }
+
+    pub fn rebuild_hint(&self, path: &Path) -> Option<&'static str> {
+        artifact_info(self.locate(path)?.tag).map(|artifact| artifact.reason)
+    }
+
     /// Finds the node for an absolute path along with the root it belongs to.
     pub fn locate(&self, path: &Path) -> Option<&Node> {
         self.roots.iter().find_map(|(root, node)| {
@@ -54,6 +74,9 @@ impl Scan {
     }
 
     pub fn remove(&mut self, path: &Path) -> Option<Node> {
+        if let Some(index) = self.roots.iter().position(|(root, _)| root == path) {
+            return Some(self.roots.remove(index).1);
+        }
         self.roots.iter_mut().find_map(|(root, node)| {
             let rel = path.strip_prefix(root).ok()?;
             if rel.as_os_str().is_empty() {
@@ -97,15 +120,8 @@ impl Item {
         self.newest > 0 && now - self.newest > STALE_AFTER
     }
 
-    pub fn cleanable(&self, now: i64) -> bool {
-        // Personal files are never suggested, however old they are.
-        !self.loose
-            && !self.protected
-            && match self.safety {
-                Safety::Safe => true,
-                Safety::Review => self.stale(now),
-                Safety::Keep => false,
-            }
+    pub fn cleanable(&self) -> bool {
+        !self.loose && !self.protected && self.safety == Safety::Safe
     }
 }
 
@@ -168,16 +184,17 @@ impl Builder<'_> {
     fn add_item(&mut self, ctx: &Context, path: &Path, node: &Node) -> (usize, usize) {
         let group = ctx.category.index();
         let items = &mut self.groups[group].items;
+        let (safety, reason, protected) = self.rules.classify(path, node, ctx.safety, ctx.reason);
         items.push(Item {
             path: path.to_path_buf(),
             size: node.size,
             files: node.files,
             newest: node.newest,
             dir: node.dir,
-            safety: ctx.safety,
-            reason: ctx.reason,
+            safety,
+            reason,
             permanent: ctx.permanent,
-            protected: self.rules.is_protected(path),
+            protected,
             loose: false,
             label: item_label(path),
         });
@@ -467,6 +484,30 @@ mod tests {
         let total: u64 = report.groups.iter().map(|g| g.size).sum();
         assert!(total <= scanned.scanned_bytes());
         assert!(scanned.scanned_bytes() - total < 1 << 20);
+    }
+
+    #[test]
+    fn inactivity_needs_an_old_project_and_does_not_upgrade_a_virtualenv() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let venv = path.join(".venv");
+        std::fs::create_dir(&venv).unwrap();
+        std::fs::write(venv.join("python"), vec![2; 8192]).unwrap();
+        std::fs::write(path.join("requirements.txt"), "lib").unwrap();
+        let node = crate::scan::walk::scan(&path, &crate::scan::walk::Progress::default());
+        let now = node.newest + STALE_AFTER + 1;
+        let mut scan = Scan {
+            roots: vec![(path, node)],
+            volume: None,
+            elapsed: Duration::ZERO,
+            custom: true,
+        };
+        assert!(scan.inactivity(&venv, now).is_some());
+        let report = build(&scan, &Rules::new(None, vec![]), now);
+        let env = &report.group(Category::Developer).items[0];
+        assert!(env.stale(now) && !env.cleanable());
+        scan.roots[0].1.newest = now;
+        assert!(scan.inactivity(&venv, now).is_none());
     }
 
     #[test]

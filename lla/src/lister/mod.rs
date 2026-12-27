@@ -21,4 +21,5 @@ mod recursive;
 
 pub use basic::BasicLister;
 pub use fuzzy::{FuzzyLister, SearchMode};
+pub(crate) use preview::search_line;
 pub use recursive::{ExcludedPaths, RecursiveLister};

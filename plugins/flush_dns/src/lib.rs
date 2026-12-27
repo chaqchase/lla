@@ -93,7 +93,9 @@ impl FlushDnsPlugin {
         config.flush_history.insert(
             0,
             FlushHistoryEntry {
-                timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                timestamp: jiff::ZonedDateTime::now()
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
                 os: os.to_string(),
                 success,
             },

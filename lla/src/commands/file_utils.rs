@@ -1,24 +1,20 @@
 use crate::commands::args::{Args, OutputMode};
 use crate::config::Config;
 use crate::error::Result;
-use crate::filter::{
-    CaseInsensitiveFilter, CompositeFilter, ExtensionFilter, FileFilter, FilterOperation,
-    GlobFilter, PatternFilter, RegexFilter,
-};
 use crate::formatter::column_config::parse_columns;
-use crate::formatter::{csv as csv_writer, json as json_writer};
 use crate::formatter::{
     DefaultFormatter, FileFormatter, FuzzyFormatter, GitFormatter, GridFormatter, LongFormatter,
     RecursiveFormatter, SizeMapFormatter, TableFormatter, TimelineFormatter, TreeFormatter,
 };
 use crate::lister::{
-    archive as archive_lister, BasicLister, ExcludedPaths, FileLister, FuzzyLister, RecursiveLister,
+    archive as archive_lister, BasicLister, FileLister, FuzzyLister, RecursiveLister,
 };
 use crate::plugin::PluginManager;
 use crate::sorter::{
     sort_entries, AlphabeticalSorter, DateSorter, FileSorter, SizeSorter, SortOptions,
 };
-use crate::utils::{fs_metadata, hyperlink};
+use crate::theme::report;
+use crate::utils::fs_metadata;
 use ignore::WalkBuilder;
 use lla_plugin_interface::proto::{DecoratedEntry, EntryMetadata};
 use rayon::prelude::*;
@@ -27,164 +23,430 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub fn list_directory(
+use super::{changes::Changes, selection::Selection};
+use std::sync::atomic::{AtomicBool, Ordering};
+pub struct Listing {
+    pub entries: Vec<DecoratedEntry>,
+    pub changes: Changes,
+    pub incomplete: bool,
+    pub native: HashMap<String, PathBuf>,
+}
+
+fn warn(message: impl std::fmt::Display) {
+    eprintln!(
+        "{} {}",
+        report::warning("Warning:"),
+        report::plain(&message.to_string())
+    );
+}
+
+pub(super) fn query_entry(path: &Path) -> Result<DecoratedEntry> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| crate::error::LlaError::Other("Plugin fields require UTF-8 paths".into()))?;
+    Ok(DecoratedEntry {
+        path: path.into(),
+        metadata: Some(convert_metadata(&Path::new(path).symlink_metadata()?)),
+        ..Default::default()
+    })
+}
+
+pub(super) fn collect(
     args: &Args,
     config: &Config,
-    plugin_manager: &mut PluginManager,
-    config_error: Option<crate::error::LlaError>,
-) -> Result<()> {
-    hyperlink::set_enabled(args.hyperlinks && matches!(args.output_mode, OutputMode::Human));
-    // Record directory visit for jump history (respect exclude_paths inside)
-    crate::commands::jump::record_visit(&args.directory, config);
-    if let Some(error) = config_error {
-        eprintln!("Warning: {}", error);
-    }
-
-    for plugin in &args.enable_plugin {
-        if let Err(e) = plugin_manager.enable_plugin(plugin) {
-            eprintln!("Failed to enable plugin '{}': {}", plugin, e);
-        }
-    }
-    for plugin in &args.disable_plugin {
-        if let Err(e) = plugin_manager.disable_plugin(plugin) {
-            eprintln!("Failed to disable plugin '{}': {}", plugin, e);
-        }
-    }
-
-    let lister = create_lister(args, config);
-    let sorter = create_sorter(args);
-    let filter = create_filter(args);
-    let formatter = create_formatter(args, config);
+    plugins: &mut PluginManager,
+    repos: &mut super::changes::RepositoryCache,
+) -> Result<Listing> {
+    let root = Path::new(&args.directory);
+    let selection = Arc::new(Selection::new(args, config)?);
     let format = get_format(args);
-
-    // Archive auto-detection branch
-    let p = std::path::Path::new(&args.directory);
-    let path_is_symlink = p
-        .symlink_metadata()
-        .map(|metadata| metadata.is_symlink())
-        .unwrap_or(false);
-    let path_is_archive =
-        !path_is_symlink && p.is_file() && archive_lister::is_archive_path_str(&args.directory);
-    if path_is_archive {
-        let decorated_files =
-            list_and_decorate_archive_entries(args, &filter, plugin_manager, format)?;
-        let decorated_files = sort_files(decorated_files, &sorter, args)?;
-
-        return match args.output_mode {
-            OutputMode::Human => {
-                let formatted_output = formatter.format_files(
-                    decorated_files.as_slice(),
-                    plugin_manager,
-                    args.depth,
-                )?;
-                if !formatted_output.is_empty() {
-                    println!("{}", formatted_output);
+    let changes = if args.changed {
+        repos.load(root, args.since.as_deref())?
+    } else if args.git_format && (!matches!(args.output_mode, OutputMode::Human) || args.watch) {
+        repos.load(root, None).unwrap_or_else(|error| {
+            warn(error);
+            Changes::default()
+        })
+    } else {
+        Changes::default()
+    };
+    let incomplete = AtomicBool::new(false);
+    let recursive = args.recursive_format || args.tree_format;
+    let mut native = HashMap::new();
+    let file = root.symlink_metadata();
+    let archive = !args.changed
+        && file.as_ref().is_ok_and(|m| m.is_file())
+        && archive_lister::is_archive_path_str(&args.directory);
+    if archive && (args.print0 || args.explore || args.fuzzy_format) {
+        return Err(crate::error::LlaError::Parse(
+            "Archive members are read-only virtual paths. List them with lla -t or --json.".into(),
+        ));
+    }
+    let mut entries = if archive {
+        list_and_decorate_archive_entries(args, &selection, plugins, format)?
+    } else {
+        let paths: Vec<PathBuf> = if args.fuzzy_format {
+            let select = selection.clone();
+            let mut finder = FuzzyLister::new(
+                config.clone(),
+                args.respect_gitignore,
+                args.show_icons,
+                args.fuzzy_mode,
+            );
+            if !args.where_filters.is_empty() {
+                // The UI can preview and act on a path before it is picked. Resolve provider
+                // eligibility on this thread before exposing anything to the indexer.
+                let mut eligible = HashSet::new();
+                let mut batch = Vec::new();
+                let mut flush = |batch: &mut Vec<DecoratedEntry>| -> Result<()> {
+                    plugins.query(batch, args)?;
+                    eligible.extend(batch.drain(..).map(|e| PathBuf::from(e.path)));
+                    Ok(())
+                };
+                let mut test = |p: PathBuf| -> Result<()> {
+                    if select.accepts(&p, p.is_dir()) && p.symlink_metadata().is_ok() {
+                        batch.push(query_entry(&p)?);
+                        if batch.len() >= 256 {
+                            flush(&mut batch)?
+                        }
+                    }
+                    Ok(())
+                };
+                if args.changed {
+                    for p in changes.files.keys() {
+                        test(p.clone())?
+                    }
+                } else {
+                    walk(
+                        args,
+                        config,
+                        &selection,
+                        args.explicit_depth,
+                        &incomplete,
+                        &mut test,
+                    )?
                 }
-                Ok(())
+                flush(&mut batch)?;
+                finder = finder.with_selection(Arc::new(move |p, dir| {
+                    eligible.contains(p) && select.accepts(p, dir)
+                }));
+            } else if args.filter.is_some()
+                || !args.refine_filters.is_empty()
+                || args.explicit_depth.is_some()
+                || !config.exclude_paths.is_empty()
+                || args.no_dotfiles
+                || args.dotfiles_only
+                || args.dirs_only
+                || args.files_only
+                || args.no_dirs
+                || args.no_files
+                || args.symlinks_only
+                || args.no_symlinks
+                || args.size_filter.is_some()
+                || args.modified_filter.is_some()
+                || args.created_filter.is_some()
+            {
+                finder = finder.with_selection(Arc::new(move |p, dir| select.accepts(p, dir)));
             }
-            OutputMode::Json { pretty } => {
-                let include_git_status = args.git_format;
-                json_writer::write_json_array_stream(
-                    decorated_files,
-                    plugin_manager,
-                    pretty,
-                    include_git_status,
-                )
+            if args.explore {
+                let nav = selection.clone();
+                finder = finder
+                    .with_navigation(Arc::new(move |p| nav.navigate(p)))
+                    .explore();
             }
-            OutputMode::Ndjson => {
-                let include_git_status = args.git_format;
-                json_writer::write_ndjson_stream(
-                    decorated_files,
-                    plugin_manager,
-                    include_git_status,
-                )
+            if args.changed {
+                let paths = changes
+                    .files
+                    .keys()
+                    .filter(|p| {
+                        if p.symlink_metadata().is_ok() {
+                            selection.accepts(p, false)
+                        } else {
+                            args.where_filters.is_empty() && selection.deleted(p)
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                let scope = root.to_path_buf();
+                let since = args.since.clone();
+                finder = finder.with_changes(
+                    paths,
+                    Arc::new(move |p| super::changes::preview(&scope, p, since.as_deref())),
+                );
             }
-            OutputMode::Csv => {
-                let include_git_status = args.git_format;
-                csv_writer::write_csv_stream(decorated_files, plugin_manager, include_git_status)
+            finder.list_files(&args.directory, false, args.explicit_depth)?
+        } else if args.changed {
+            changes.files.keys().cloned().collect()
+        } else if !file?.is_dir() {
+            vec![root.to_owned()]
+        } else if args.respect_gitignore {
+            let mut paths = vec![];
+            walk(
+                args,
+                config,
+                &selection,
+                if recursive { args.depth } else { Some(1) },
+                &incomplete,
+                |p| {
+                    paths.push(p);
+                    Ok(())
+                },
+            )?;
+            paths
+        } else if recursive {
+            let lister = RecursiveLister::new(config.clone(), args.no_dotfiles);
+            let paths = lister.list_files(&args.directory, true, args.depth)?;
+            incomplete.store(lister.incomplete.load(Ordering::Relaxed), Ordering::Relaxed);
+            paths
+        } else {
+            BasicLister.list_files(&args.directory, false, None)?
+        };
+        let sizes = needs_directory_sizes(args, config);
+        let mut entries: Vec<_> = paths
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, p)| {
+                if !selection.named(p) {
+                    return None;
+                }
+                let (mut md, target) = match metadata_for_path(p, args) {
+                    Ok(m) => m,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && args.changed
+                            && selection.deleted(p) =>
+                    {
+                        return Some(DecoratedEntry {
+                            path: p.to_string_lossy().into_owned(),
+                            ..Default::default()
+                        })
+                    }
+                    Err(e) => {
+                        warn(format_args!("could not inspect {}: {e}", p.display()));
+                        incomplete.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                };
+                if sizes && md.is_dir && !md.is_symlink {
+                    match calculate_dir_size(p) {
+                        Ok(size) => md.size = size,
+                        Err(err) => {
+                            warn(format_args!("{}: {err}", p.display()));
+                            incomplete.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                if !selection.metadata(&md, target.as_ref()) {
+                    return None;
+                }
+                let mut fields = HashMap::new();
+                if md.is_symlink {
+                    if !args.show_symlink_target {
+                        fields.insert("hide_symlink_target".to_string(), "true".into());
+                    } else if let Ok(dest) = fs::read_link(p) {
+                        fields.insert(
+                            "symlink_target".to_string(),
+                            dest.to_string_lossy().into_owned(),
+                        );
+                    }
+                    if target.is_none() {
+                        fields.insert("invalid_symlink".to_string(), "true".into());
+                    }
+                }
+                let path = if args.print0 && p.to_str().is_none() {
+                    format!("\0{idx}")
+                } else {
+                    p.to_string_lossy().into_owned()
+                };
+                Some(DecoratedEntry {
+                    path,
+                    metadata: Some(md),
+                    custom_fields: fields,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        if args.print0 {
+            for e in &entries {
+                if let Some(index) = e
+                    .path
+                    .strip_prefix('\0')
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    native.insert(e.path.clone(), paths[index].clone());
+                }
+            }
+        }
+        if args.changed {
+            let mut present = Vec::new();
+            entries.retain_mut(|e| {
+                if e.metadata.is_some() {
+                    present.push(std::mem::take(e));
+                    false
+                } else {
+                    true
+                }
+            });
+            plugins.decorate_entries(&mut present, format);
+            entries.extend(present);
+        } else {
+            plugins.decorate_entries(&mut entries, format);
+        }
+        entries
+    };
+    if !plugins.query(&mut entries, args)? {
+        entries = sort_files(entries, &create_sorter(args), args)?;
+    }
+    Ok(Listing {
+        entries,
+        changes,
+        native,
+        incomplete: incomplete.into_inner(),
+    })
+}
+
+pub fn walk(
+    args: &Args,
+    config: &Config,
+    selection: &Arc<Selection>,
+    depth: Option<usize>,
+    incomplete: &AtomicBool,
+    mut visit: impl FnMut(PathBuf) -> Result<()>,
+) -> Result<()> {
+    let ignore = args.respect_gitignore;
+    let visible = selection.clone();
+    let mut builder = WalkBuilder::new(&args.directory);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(ignore)
+        .git_global(ignore)
+        .git_exclude(ignore)
+        .ignore(ignore)
+        .parents(ignore)
+        .require_git(false)
+        .max_depth(depth)
+        .same_file_system(true)
+        .filter_entry(move |item| {
+            item.depth() == 0 || (item.file_name() != ".git" && visible.navigate(item.path()))
+        });
+    let limit = config.listers.recursive.max_entries.unwrap_or(usize::MAX);
+    let mut count = 0;
+    for entry in builder.build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                incomplete.store(true, Ordering::Relaxed);
+                warn(format_args!("incomplete traversal: {e}"));
+                continue;
             }
         };
+        if let Some(error) = entry.error() {
+            warn(format_args!("incomplete ignore rules: {error}"));
+            incomplete.store(true, Ordering::Relaxed);
+        }
+        if entry.depth() == 0 && entry.path().is_dir() {
+            continue;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_dir())
+            && (args.tree_format || args.recursive_format)
+            && args.search.is_none()
+        {
+            if count >= limit {
+                incomplete.store(true, Ordering::Relaxed);
+                warn(format_args!(
+                    "truncated after {limit} files (listers.recursive.max_entries)"
+                ));
+                break;
+            }
+            count += 1;
+        }
+        visit(entry.into_path())?;
     }
+    Ok(())
+}
 
-    // Single file path handling: allow listing one file
-    if p.is_file() || path_is_symlink {
-        let decorated_files = list_and_decorate_single_file(args, &filter, plugin_manager, format)?;
-        let decorated_files = sort_files(decorated_files, &sorter, args)?;
-
-        return match args.output_mode {
-            OutputMode::Human => {
-                let formatted_output = formatter.format_files(
-                    decorated_files.as_slice(),
-                    plugin_manager,
-                    args.depth,
-                )?;
-                if !formatted_output.is_empty() {
-                    println!("{}", formatted_output);
+pub fn render(
+    args: &Args,
+    config: &Config,
+    plugins: &mut PluginManager,
+    listing: &Listing,
+) -> Result<String> {
+    let mut entries;
+    let shown = if args.tree_format {
+        entries = listing.entries.clone();
+        let root = Path::new(&args.directory);
+        let mut known: HashSet<PathBuf> = entries.iter().map(|e| PathBuf::from(&e.path)).collect();
+        for entry in &listing.entries {
+            for parent in Path::new(&entry.path).ancestors().skip(1) {
+                if !parent.starts_with(root) || !known.insert(parent.to_owned()) {
+                    break;
                 }
-                Ok(())
+                entries.push(DecoratedEntry {
+                    path: parent.to_string_lossy().into_owned(),
+                    metadata: Some(EntryMetadata {
+                        is_dir: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
             }
-            OutputMode::Json { pretty } => {
-                let include_git_status = args.git_format;
-                json_writer::write_json_array_stream(
-                    decorated_files,
-                    plugin_manager,
-                    pretty,
-                    include_git_status,
-                )
+        }
+        if args.changed {
+            for entry in &mut entries {
+                if let Some(c) = listing.changes.files.get(Path::new(&entry.path)) {
+                    entry
+                        .custom_fields
+                        .insert("change_status".into(), c.label().into());
+                }
             }
-            OutputMode::Ndjson => {
-                let include_git_status = args.git_format;
-                json_writer::write_ndjson_stream(
-                    decorated_files,
-                    plugin_manager,
-                    include_git_status,
-                )
-            }
-            OutputMode::Csv => {
-                let include_git_status = args.git_format;
-                csv_writer::write_csv_stream(decorated_files, plugin_manager, include_git_status)
-            }
+        }
+        &entries
+    } else if args.changed && !args.fuzzy_format {
+        let title = match &args.since {
+            Some(reference) => format!("Changes since {}", report::plain(reference)),
+            None => "Git changes".to_string(),
         };
-    }
-
-    let mut decorated_files =
-        list_and_decorate_files(args, config, &lister, &filter, plugin_manager, format)?;
-
-    if !args.refine_filters.is_empty() {
-        decorated_files =
-            apply_refine_filters(decorated_files, &args.refine_filters, args.case_sensitive)?;
-    }
-
-    let decorated_files = sort_files(decorated_files, &sorter, args)?;
-
-    match args.output_mode {
-        OutputMode::Human => {
-            let formatted_output =
-                formatter.format_files(decorated_files.as_slice(), plugin_manager, args.depth)?;
-            if !formatted_output.is_empty() {
-                println!("{}", formatted_output);
+        let mut text = report::heading(title).to_string();
+        let width = report::width();
+        let status_width = if width >= 44 { 17 } else { 0 };
+        for e in &listing.entries {
+            if let Some(c) = listing.changes.files.get(Path::new(&e.path)) {
+                let status = super::changes::status_label(c.label(), status_width);
+                let path = report::path(report::plain(&e.path));
+                text.push('\n');
+                if let Some(old) = &c.old {
+                    text.push_str(&report::row_at_width(
+                        2,
+                        &[
+                            status,
+                            report::muted(report::plain(old)),
+                            report::label("→"),
+                            path,
+                        ],
+                        width,
+                    ));
+                } else {
+                    text.push_str(&report::row_at_width(2, &[status, path], width));
+                }
             }
-            Ok(())
         }
-        OutputMode::Json { pretty } => {
-            // Only include git status if git format was requested
-            let include_git_status = args.git_format;
-            json_writer::write_json_array_stream(
-                decorated_files,
-                plugin_manager,
-                pretty,
-                include_git_status,
-            )
+        if listing.entries.is_empty() {
+            text.push_str(&format!("\n  {}", report::muted("No matching changes.")));
         }
-        OutputMode::Ndjson => {
-            let include_git_status = args.git_format;
-            json_writer::write_ndjson_stream(decorated_files, plugin_manager, include_git_status)
-        }
-        OutputMode::Csv => {
-            let include_git_status = args.git_format;
-            csv_writer::write_csv_stream(decorated_files, plugin_manager, include_git_status)
-        }
-    }
+        return Ok(text);
+    } else {
+        &listing.entries
+    };
+    create_formatter(args, config).format_files(
+        shown,
+        plugins,
+        if args.changed {
+            args.explicit_depth
+        } else {
+            args.depth
+        },
+    )
 }
 
 pub fn get_format(args: &Args) -> &'static str {
@@ -248,7 +510,7 @@ fn metadata_for_path(
     Ok((metadata, target_metadata))
 }
 
-fn calculate_dir_size(path: &Path) -> std::io::Result<u64> {
+pub(super) fn calculate_dir_size(path: &Path) -> std::io::Result<u64> {
     if !path.is_dir() {
         return Ok(0);
     }
@@ -260,21 +522,10 @@ fn calculate_dir_size(path: &Path) -> std::io::Result<u64> {
     let mut pending = vec![path.to_path_buf()];
     let mut files = Vec::new();
 
-    let mut first_directory = true;
     while let Some(directory) = pending.pop() {
-        // Unreadable subdirectories are skipped so one permission error doesn't
-        // discard the size of everything else; the top directory must be readable.
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if first_directory => return Err(error),
-            Err(_) => continue,
-        };
-        first_directory = false;
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
             if file_type.is_symlink() {
                 continue;
             }
@@ -294,7 +545,7 @@ fn calculate_dir_size(path: &Path) -> std::io::Result<u64> {
         .try_fold(
             || 0u64,
             |total, file| {
-                let size = fs::symlink_metadata(file).map_or(0, |metadata| metadata.len());
+                let size = fs::symlink_metadata(file)?.len();
                 Ok(total.saturating_add(size))
             },
         )
@@ -333,221 +584,9 @@ fn needs_directory_sizes(args: &Args, config: &Config) -> bool {
         || args.size_filter.is_some()
 }
 
-pub fn list_and_decorate_files(
-    args: &Args,
-    config: &Config,
-    lister: &Arc<dyn FileLister + Send + Sync>,
-    filter: &Arc<dyn FileFilter + Send + Sync>,
-    plugin_manager: &mut PluginManager,
-    format: &str,
-) -> Result<Vec<DecoratedEntry>> {
-    let raw_paths = if args.respect_gitignore && !args.fuzzy_format {
-        list_files_with_gitignore(args, config)?
-    } else {
-        lister.list_files(
-            &args.directory,
-            args.tree_format || args.recursive_format,
-            args.depth,
-        )?
-    };
-
-    let should_calculate_dir_sizes = needs_directory_sizes(args, config);
-
-    let excluded = ExcludedPaths::new(config, Path::new(&args.directory));
-    let entries: Vec<DecoratedEntry> = raw_paths
-        .into_par_iter()
-        .filter(|path| !excluded.contains(path))
-        .filter_map(|path| {
-            let (mut metadata, target_metadata) = match metadata_for_path(&path, args) {
-                Ok(metadata) => metadata,
-                // Removed between reading the directory and inspecting it.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-                // `lstat` succeeds on broken symlinks, so any other failure means
-                // the entry itself could not be inspected (e.g. permissions).
-                Err(_) => {
-                    path.file_name()?;
-                    let mut custom_fields = HashMap::new();
-                    custom_fields.insert("unreadable".to_string(), "true".to_string());
-                    return Some(DecoratedEntry {
-                        path: path.to_string_lossy().into_owned(),
-                        metadata: Some(EntryMetadata::default()),
-                        custom_fields,
-                        typed_fields: Default::default(),
-                    });
-                }
-            };
-
-            let is_dotfile = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with('.'))
-                .unwrap_or(false);
-
-            let is_current_or_parent_dir = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n == "." || n == "..")
-                .unwrap_or(false);
-
-            if (args.dotfiles_only && !is_dotfile)
-                || (args.no_dotfiles && is_dotfile)
-                || (args.almost_all && is_current_or_parent_dir)
-            {
-                return None;
-            }
-
-            let should_include = if args.dirs_only {
-                if metadata.is_symlink {
-                    args.show_symlinks
-                        && target_metadata
-                            .as_ref()
-                            .is_some_and(|target| target.is_dir())
-                } else {
-                    metadata.is_dir
-                }
-            } else if args.files_only {
-                if metadata.is_symlink {
-                    args.show_symlinks
-                        && target_metadata
-                            .as_ref()
-                            .is_some_and(|target| target.is_file())
-                } else {
-                    metadata.is_file
-                }
-            } else if args.symlinks_only {
-                metadata.is_symlink && !args.no_symlinks
-            } else if metadata.is_symlink {
-                !args.no_symlinks
-            } else {
-                let include_dirs = !args.no_dirs;
-                let include_files = !args.no_files;
-
-                (metadata.is_dir && include_dirs) || (metadata.is_file && include_files)
-            };
-
-            if !should_include {
-                return None;
-            }
-
-            if !filter
-                .filter_files(std::slice::from_ref(&path))
-                .map(|v| !v.is_empty())
-                .unwrap_or(false)
-            {
-                return None;
-            }
-
-            if should_calculate_dir_sizes && metadata.is_dir {
-                if let Ok(dir_size) = calculate_dir_size(&path) {
-                    metadata.size = dir_size;
-                }
-            }
-
-            if !matches_metadata_filters(args, &metadata) {
-                return None;
-            }
-
-            let mut custom_fields = HashMap::new();
-            if metadata.is_symlink {
-                if !args.show_symlink_target {
-                    custom_fields.insert("hide_symlink_target".to_string(), "true".to_string());
-                }
-                if args.show_symlink_target {
-                    if let Ok(target) = std::fs::read_link(&path) {
-                        custom_fields.insert(
-                            "symlink_target".to_string(),
-                            target.to_string_lossy().into_owned(),
-                        );
-                    }
-                }
-                if target_metadata.is_none() {
-                    custom_fields.insert("invalid_symlink".to_string(), "true".to_string());
-                }
-            }
-
-            Some(DecoratedEntry {
-                path: path.to_string_lossy().into_owned(),
-                metadata: Some(metadata),
-                custom_fields,
-                typed_fields: Default::default(),
-            })
-        })
-        .collect();
-
-    let mut decorated_entries = entries;
-    plugin_manager.decorate_entries(&mut decorated_entries, format);
-
-    Ok(decorated_entries)
-}
-
-fn list_files_with_gitignore(args: &Args, config: &Config) -> Result<Vec<PathBuf>> {
-    let should_recurse = args.tree_format || args.recursive_format;
-    let mut builder = WalkBuilder::new(&args.directory);
-    builder
-        .hidden(false)
-        .follow_links(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .parents(true)
-        .ignore(true)
-        .require_git(false)
-        .same_file_system(true);
-
-    if args.respect_gitignore {
-        builder.filter_entry(|entry| !path_contains_git_dir(entry.path()));
-    }
-
-    if !should_recurse {
-        builder.max_depth(Some(1));
-    } else if let Some(depth) = args.depth {
-        builder.max_depth(Some(depth));
-    }
-
-    let max_entries = config.listers.recursive.max_entries.unwrap_or(usize::MAX);
-
-    let mut entries = Vec::new();
-    let mut file_counter = 0usize;
-
-    for dent in builder.build() {
-        // Skip unreadable entries instead of aborting the whole listing.
-        let Ok(entry) = dent else { continue };
-
-        if args.respect_gitignore && path_contains_git_dir(entry.path()) {
-            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                continue;
-            }
-            continue;
-        }
-        if entry.depth() == 0 {
-            continue;
-        }
-
-        if should_recurse {
-            if let Some(ft) = entry.file_type() {
-                if ft.is_file() {
-                    if file_counter >= max_entries {
-                        break;
-                    }
-                    file_counter += 1;
-                }
-            }
-        }
-
-        entries.push(entry.into_path());
-    }
-
-    Ok(entries)
-}
-
-fn path_contains_git_dir(path: &Path) -> bool {
-    path.components()
-        .any(|component| component.as_os_str() == ".git")
-}
-
 pub fn list_and_decorate_archive_entries(
     args: &Args,
-    filter: &Arc<dyn FileFilter + Send + Sync>,
+    selection: &Selection,
     plugin_manager: &mut PluginManager,
     format: &str,
 ) -> Result<Vec<DecoratedEntry>> {
@@ -608,127 +647,14 @@ pub fn list_and_decorate_archive_entries(
             ..EntryMetadata::default()
         });
 
-        let is_dotfile = pb
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with('.'))
-            .unwrap_or(false);
-
-        let is_current_or_parent_dir = pb
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n == "." || n == "..")
-            .unwrap_or(false);
-
-        if (args.dotfiles_only && !is_dotfile)
-            || (args.no_dotfiles && is_dotfile)
-            || (args.almost_all && is_current_or_parent_dir)
-        {
+        if !selection.named(&pb) || !selection.metadata(&md, None) {
             continue;
         }
-
-        let should_include = if args.dirs_only {
-            md.is_dir
-        } else if args.files_only {
-            md.is_file
-        } else if args.symlinks_only {
-            md.is_symlink && !args.no_symlinks
-        } else {
-            let include_dirs = !args.no_dirs;
-            let include_files = !args.no_files;
-            let include_symlinks = !args.no_symlinks;
-
-            (md.is_dir && include_dirs)
-                || (md.is_file && include_files)
-                || (md.is_symlink && include_symlinks)
-        };
-
-        if !should_include {
-            continue;
-        }
-
-        if !matches_metadata_filters(args, &md) {
-            continue;
-        }
-
-        // Apply name/path filters
-        if !filter
-            .filter_files(std::slice::from_ref(&pb))
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-
         plugin_manager.decorate_entry(&mut entry, format);
         filtered.push(entry);
     }
 
     Ok(filtered)
-}
-
-pub fn list_and_decorate_single_file(
-    args: &Args,
-    filter: &Arc<dyn FileFilter + Send + Sync>,
-    plugin_manager: &mut PluginManager,
-    format: &str,
-) -> Result<Vec<DecoratedEntry>> {
-    use std::fs;
-    use std::path::Path;
-
-    let path = Path::new(&args.directory);
-    let mut entries: Vec<DecoratedEntry> = Vec::with_capacity(1);
-
-    // Apply filter against this single path
-    if !filter
-        .filter_files(std::slice::from_ref(&path.to_path_buf()))
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
-        return Ok(entries);
-    }
-
-    // Read metadata and map to EntryMetadata
-    let (mut metadata, target_metadata) = metadata_for_path(path, args)?;
-
-    if args.include_dirs && metadata.is_dir {
-        if let Ok(dir_size) = calculate_dir_size(path) {
-            metadata.size = dir_size;
-        }
-    }
-
-    if !matches_metadata_filters(args, &metadata) {
-        return Ok(entries);
-    }
-
-    let mut custom_fields = HashMap::new();
-    if metadata.is_symlink {
-        if !args.show_symlink_target {
-            custom_fields.insert("hide_symlink_target".to_string(), "true".to_string());
-        }
-        if args.show_symlink_target {
-            if let Ok(target) = fs::read_link(path) {
-                custom_fields.insert(
-                    "symlink_target".to_string(),
-                    target.to_string_lossy().into_owned(),
-                );
-            }
-        }
-        if target_metadata.is_none() {
-            custom_fields.insert("invalid_symlink".to_string(), "true".to_string());
-        }
-    }
-
-    let mut entry = DecoratedEntry {
-        path: path.to_string_lossy().into_owned(),
-        metadata: Some(metadata),
-        custom_fields,
-        typed_fields: Default::default(),
-    };
-
-    plugin_manager.decorate_entry(&mut entry, format);
-    entries.push(entry);
-    Ok(entries)
 }
 
 pub fn sort_files(
@@ -746,21 +672,6 @@ pub fn sort_files(
     Ok(files)
 }
 
-pub fn create_lister(args: &Args, config: &Config) -> Arc<dyn FileLister + Send + Sync> {
-    if args.fuzzy_format {
-        Arc::new(FuzzyLister::new(
-            config.clone(),
-            args.respect_gitignore,
-            args.show_icons,
-            args.fuzzy_mode,
-        ))
-    } else if args.tree_format || args.recursive_format {
-        Arc::new(RecursiveLister::new(config.clone(), args.no_dotfiles))
-    } else {
-        Arc::new(BasicLister)
-    }
-}
-
 pub fn create_sorter(args: &Args) -> Arc<dyn FileSorter + Send + Sync> {
     let sorter: Arc<dyn FileSorter + Send + Sync> = match args.sort_by.as_str() {
         "name" => Arc::new(AlphabeticalSorter),
@@ -770,70 +681,6 @@ pub fn create_sorter(args: &Args) -> Arc<dyn FileSorter + Send + Sync> {
     };
 
     sorter
-}
-
-pub fn create_filter(args: &Args) -> Arc<dyn FileFilter + Send + Sync> {
-    match &args.filter {
-        Some(filter_str) => {
-            if filter_str.contains(" AND ") {
-                let mut composite = CompositeFilter::new(FilterOperation::And);
-                for part in filter_str.split(" AND ") {
-                    composite.add_filter(create_base_filter(part.trim(), !args.case_sensitive));
-                }
-                Arc::new(composite)
-            } else if filter_str.contains(" OR ") {
-                let mut composite = CompositeFilter::new(FilterOperation::Or);
-                for part in filter_str.split(" OR ") {
-                    composite.add_filter(create_base_filter(part.trim(), !args.case_sensitive));
-                }
-                Arc::new(composite)
-            } else if let Some(pattern) = filter_str.strip_prefix("NOT ") {
-                let mut composite = CompositeFilter::new(FilterOperation::Not);
-                composite.add_filter(create_base_filter(pattern, !args.case_sensitive));
-                Arc::new(composite)
-            } else if let Some(pattern) = filter_str.strip_prefix("XOR ") {
-                let mut composite = CompositeFilter::new(FilterOperation::Xor);
-                composite.add_filter(create_base_filter(pattern, !args.case_sensitive));
-                Arc::new(composite)
-            } else {
-                Arc::from(create_base_filter(filter_str, !args.case_sensitive))
-            }
-        }
-        None => Arc::new(PatternFilter::new("".to_string())),
-    }
-}
-
-fn create_base_filter(pattern: &str, case_insensitive: bool) -> Box<dyn FileFilter + Send + Sync> {
-    if let Some(pattern) = pattern.strip_prefix("regex:") {
-        let pattern = if case_insensitive {
-            format!("(?i){}", pattern)
-        } else {
-            pattern.to_string()
-        };
-        return Box::new(RegexFilter::new(pattern));
-    }
-
-    // The case-insensitive wrapper lowercases file names, so the pattern has to
-    // be lowercased too or `-f README` could never match.
-    let pattern = if case_insensitive {
-        pattern.to_lowercase()
-    } else {
-        pattern.to_string()
-    };
-    let base_filter: Box<dyn FileFilter + Send + Sync> =
-        if let Some(pattern) = pattern.strip_prefix("glob:") {
-            Box::new(GlobFilter::new(pattern.to_string()))
-        } else if let Some(pattern) = pattern.strip_prefix('.') {
-            Box::new(ExtensionFilter::new(pattern.to_string()))
-        } else {
-            Box::new(PatternFilter::new(pattern))
-        };
-
-    if case_insensitive {
-        Box::new(CaseInsensitiveFilter::new(base_filter))
-    } else {
-        base_filter
-    }
 }
 
 pub fn create_formatter(args: &Args, config: &Config) -> Box<dyn FileFormatter> {
@@ -920,68 +767,22 @@ fn add_requested_metadata_columns(
     columns
 }
 
-fn matches_metadata_filters(args: &Args, metadata: &EntryMetadata) -> bool {
-    if let Some(size_range) = &args.size_filter {
-        if !size_range.matches(metadata.size) {
-            return false;
-        }
-    }
-
-    if let Some(modified_range) = &args.modified_filter {
-        if metadata.modified == 0 || !modified_range.matches_epoch_secs(metadata.modified) {
-            return false;
-        }
-    }
-
-    if let Some(created_range) = &args.created_filter {
-        if metadata.created == 0 || !created_range.matches_epoch_secs(metadata.created) {
-            return false;
-        }
-    }
-
-    true
-}
-
-fn apply_refine_filters(
-    entries: Vec<DecoratedEntry>,
-    refinements: &[String],
-    case_sensitive: bool,
-) -> Result<Vec<DecoratedEntry>> {
-    if refinements.is_empty() {
-        return Ok(entries);
-    }
-
-    let mut current_paths: Vec<PathBuf> = entries
-        .iter()
-        .map(|entry| PathBuf::from(&entry.path))
-        .collect();
-
-    for expr in refinements {
-        let filter = create_base_filter(expr, !case_sensitive);
-        current_paths = filter.filter_files(&current_paths)?;
-        if current_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-    }
-
-    let allowed: HashSet<String> = current_paths
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-
-    Ok(entries
-        .into_iter()
-        .filter(|entry| allowed.contains(&entry.path))
-        .collect())
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{symlink, MetadataExt};
 
     fn args_with_include_dirs() -> Args {
         Args {
+            changed: false,
+            watch: false,
+            explore: false,
+            strict: false,
+            print0: false,
+            since: None,
+            where_filters: vec![],
+            explicit_depth: None,
             directories: vec![".".to_string()],
             directory: ".".to_string(),
             depth: None,
@@ -1024,7 +825,6 @@ mod tests {
             dereference_symlinks: false,
             show_symlink_target: true,
             no_dotfiles: false,
-            almost_all: false,
             dotfiles_only: false,
             respect_gitignore: false,
             permission_format: "symbolic".to_string(),
@@ -1109,6 +909,7 @@ mod tests {
         assert_eq!(calculate_dir_size(root.path()).unwrap(), 18);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dereferenced_symlink_keeps_link_identity_and_uses_target_metadata() {
         let directory = tempfile::tempdir().unwrap();

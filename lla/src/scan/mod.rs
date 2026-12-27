@@ -1,6 +1,12 @@
 //! `lla scan`: find out what is filling the disk and clean it up.
 
+mod baseline;
 mod clean;
+mod history;
+mod options;
+mod safety;
+pub(crate) use options::{command, ScanOptions};
+pub(crate) use safety::{protect_for_removal, remove_for_explorer};
 mod disk;
 mod dupes;
 pub(crate) mod format;
@@ -11,7 +17,8 @@ mod walk;
 
 use crate::error::{LlaError, Result};
 use crate::theme::palette::{self, Tone};
-use colored::{Color, Colorize};
+use crate::theme::report as ui;
+use colored::Colorize;
 use dupes::Duplicates;
 use model::{Report, Scan};
 use parking_lot::Mutex;
@@ -21,16 +28,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walk::Progress;
-
-#[derive(Clone, Debug, Default)]
-pub struct ScanOptions {
-    pub path: Option<String>,
-    pub json: bool,
-    pub report: bool,
-    pub top: usize,
-    /// Look for duplicate files after the scan.
-    pub duplicates: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RootPhase {
@@ -60,7 +57,10 @@ impl DupeJob {
     pub fn try_finish(&self) -> Option<Duplicates> {
         match self.rx.try_recv() {
             Ok(found) => Some(found),
-            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Duplicates::default()),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Duplicates {
+                groups: Vec::new(),
+                incomplete: true,
+            }),
             Err(crossbeam_channel::TryRecvError::Empty) => None,
         }
     }
@@ -113,7 +113,12 @@ impl Job {
                 if let Some(candidates) = candidates {
                     let groups = dupes::find(candidates, &dupe_progress);
                     if !dupe_progress.cancelled() {
-                        let _ = dupe_tx.send(Duplicates { groups });
+                        let _ = dupe_tx.send(Duplicates {
+                            groups,
+                            incomplete: dupe_progress
+                                .incomplete
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        });
                     }
                 }
             });
@@ -160,8 +165,38 @@ pub(crate) fn unreadable_hint() -> &'static str {
     }
 }
 
+/// Same measurement and non-overlapping build roots as `lla scan`.
+pub(crate) fn project_sizes(path: &Path) -> (u64, Vec<(PathBuf, u64)>, u64) {
+    fn collect(path: &Path, node: &walk::Node, artifacts: &mut Vec<(PathBuf, u64)>) {
+        if node.tag != 0 {
+            artifacts.push((path.to_owned(), node.size));
+            return;
+        }
+        for child in node.children.iter().filter(|child| child.dir) {
+            collect(&path.join(&*child.name), child, artifacts);
+        }
+    }
+    let tree = walk::scan(path, &Progress::default());
+    let mut artifacts = Vec::new();
+    collect(path, &tree, &mut artifacts);
+    artifacts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (tree.size, artifacts, tree.unreadable)
+}
+
 pub fn run(options: ScanOptions) -> Result<()> {
-    let rules = Rules::detect();
+    if let Some(operation) = &options.operation {
+        return history::manage(operation, options.json);
+    }
+    let mut rules = Rules::detect();
+    safety::configure(&mut rules)?;
+    for path in &options.pins {
+        rules.pins.push(history::absolute(path)?);
+    }
+    let previous = options
+        .compare
+        .as_deref()
+        .map(baseline::Baseline::load)
+        .transpose()?;
     let (targets, custom) = match &options.path {
         Some(path) => {
             let path = Path::new(path);
@@ -182,21 +217,35 @@ pub fn run(options: ScanOptions) -> Result<()> {
 
     let interactive = !options.json
         && !options.report
+        && options.save.is_none()
+        && !options.remember
+        && previous.is_none()
         && std::io::stdout().is_terminal()
         && std::io::stdin().is_terminal();
     if interactive {
-        return tui::run(rules, targets, custom, options.duplicates);
+        return tui::run(
+            rules,
+            targets,
+            custom,
+            options.duplicates,
+            options.quarantine,
+        );
     }
 
     let mut job = Job::start(targets, custom, options.duplicates.then(|| rules.clone()));
-    let scan = wait_with_spinner(&job);
-    let duplicates = job.take_dupes().map(|dupes| wait_for_dupes(&dupes));
+    let progress = !options.json && std::io::stderr().is_terminal();
+    let scan = wait_with_spinner(&job, progress);
+    let duplicates = job
+        .take_dupes()
+        .map(|dupes| wait_for_dupes(&dupes, progress));
     let report = model::build(&scan, &rules, now());
-    let top = if options.top == 0 { 10 } else { options.top };
+    let top = options.top;
+    let usage = baseline::process(&scan, &report, &options, previous.as_ref())?;
     if options.json {
-        print_json(&scan, &report, duplicates.as_ref(), top)
+        print_json(&scan, &report, duplicates.as_ref(), top, &usage)
     } else {
         print_report(&scan, &report, &rules, duplicates.as_ref(), top);
+        usage.print(top);
         Ok(())
     }
 }
@@ -214,8 +263,8 @@ pub(crate) fn dupe_progress(progress: &dupes::Progress) -> Option<String> {
     })
 }
 
-fn wait_for_dupes(job: &DupeJob) -> Duplicates {
-    let spinner = std::io::stderr().is_terminal().then(|| {
+fn wait_for_dupes(job: &DupeJob, progress: bool) -> Duplicates {
+    let spinner = progress.then(|| {
         let bar = indicatif::ProgressBar::new_spinner();
         bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
         bar.enable_steady_tick(Duration::from_millis(80));
@@ -229,9 +278,10 @@ fn wait_for_dupes(job: &DupeJob) -> Duplicates {
             return found;
         }
         if let Some(bar) = &spinner {
+            let label = ui::label("Checking duplicates");
             bar.set_message(match dupe_progress(&job.progress) {
-                Some(done) => format!("Checking duplicates · {done}"),
-                None => "Checking duplicates".to_string(),
+                Some(done) => format!("{label} · {}", ui::text(done)),
+                None => label.to_string(),
             });
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -252,8 +302,8 @@ fn simplify(path: PathBuf) -> PathBuf {
     path
 }
 
-fn wait_with_spinner(job: &Job) -> Scan {
-    let spinner = std::io::stderr().is_terminal().then(|| {
+fn wait_with_spinner(job: &Job, progress: bool) -> Scan {
+    let spinner = progress.then(|| {
         let bar = indicatif::ProgressBar::new_spinner();
         bar.set_draw_target(indicatif::ProgressDrawTarget::stderr());
         bar.enable_steady_tick(Duration::from_millis(80));
@@ -276,9 +326,10 @@ fn wait_with_spinner(job: &Job) -> Scan {
                 .bytes
                 .load(std::sync::atomic::Ordering::Relaxed);
             bar.set_message(format!(
-                "Scanning · {} files · {}",
-                format::count(files),
-                format::size(bytes)
+                "{} · {} files · {}",
+                ui::label("Scanning"),
+                ui::text(format::count(files)),
+                ui::highlight(format::size(bytes))
             ));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -310,10 +361,6 @@ pub(crate) fn category_tone(category: Category) -> Tone {
     tones[category.index()]
 }
 
-fn category_color(category: Category) -> Color {
-    category_tone(category).colored()
-}
-
 fn scope_label(scan: &Scan, home: Option<&Path>) -> String {
     scan.roots
         .iter()
@@ -330,49 +377,40 @@ fn print_report(
     top: usize,
 ) {
     let home = rules.home.as_deref();
-    let mut out = String::new();
-    let mut title = format!(
-        "{}  {}",
-        "lla scan".bold(),
-        scope_label(scan, home).dimmed()
-    );
+    let mut title = vec![ui::heading("lla scan"), ui::path(scope_label(scan, home))];
     if let Some(volume) = &scan.volume {
         if !volume.label.is_empty() {
-            title.push_str(&format!("{}", format!("  ·  {}", volume.label).dimmed()));
+            title.push(ui::muted(format::visible_text(&volume.label)));
         }
     }
-    out.push_str(&title);
-    out.push('\n');
-
+    let mut lines = vec![ui::row(0, &title)];
     let total = scan
         .volume
         .as_ref()
         .map_or(scan.scanned_bytes(), |volume| volume.total);
     if let Some(volume) = &scan.volume {
-        let line = [
-            format::size(volume.used()).bold().to_string(),
-            format!("used of {}", format::size(volume.total))
-                .dimmed()
-                .to_string(),
-            "·".dimmed().to_string(),
-            format::size(volume.free).bold().to_string(),
-            "free".dimmed().to_string(),
-            "·".dimmed().to_string(),
-            format::percent(volume.used(), volume.total)
-                .bold()
-                .to_string(),
-            "full".dimmed().to_string(),
-        ]
-        .join(" ");
-        out.push_str(&line);
-        out.push('\n');
+        lines.push(ui::row(
+            2,
+            &[
+                ui::text(format!(
+                    "{} used of {}",
+                    format::size(volume.used()),
+                    format::size(volume.total)
+                )),
+                ui::highlight(format!("{} free", format::size(volume.free))),
+                ui::muted(format!(
+                    "{} full",
+                    format::percent(volume.used(), volume.total)
+                )),
+            ],
+        ));
     }
-    out.push('\n');
 
-    // One bar for the whole disk, split by category.
+    // Keep the bar and its legend inside the terminal, even with wide paths above.
     let order = report.ordered();
-    let cells = 64usize;
-    let mut bar = String::new();
+    let width = ui::width();
+    let cells = width.saturating_sub(2).min(64);
+    let mut bar = String::from("  ");
     let mut filled = 0usize;
     let mut running = 0u64;
     for category in &order {
@@ -387,35 +425,53 @@ fn print_report(
             bar.push_str(
                 &"█"
                     .repeat(end - filled)
-                    .color(category_color(*category))
+                    .color(category_tone(*category).colored())
                     .to_string(),
             );
             filled = end;
         }
     }
-    bar.push_str(&"·".repeat(cells - filled).dimmed().to_string());
-    out.push_str(&format!("{bar}\n\n"));
+    bar.push_str(&ui::muted("·".repeat(cells - filled)).to_string());
+    lines.push(bar);
+    if !order.is_empty() {
+        lines.push(String::new());
+    }
 
     for category in &order {
         let group = report.group(*category);
-        let mut line = format!(
-            "  {} {:<16} {:>9}  {:>4}",
-            "■".color(category_color(*category)),
-            scan.label(*category),
-            format::size(group.size),
-            format::percent(group.size, total),
-        );
+        let mut fields = vec![
+            "■".color(category_tone(*category).colored()),
+            ui::label(format!("{:<16}", scan.label(*category))),
+            ui::text(format!("{:>9}", format::size(group.size))),
+            ui::muted(format!("{:>4}", format::percent(group.size, total))),
+        ];
         if group.safe > 0 {
-            line.push_str(&format!(
-                "   {} {}",
-                format::size(group.safe).green(),
-                "safe to clean".dimmed()
-            ));
+            fields.push(ui::success(format!(
+                "{} safe to clean",
+                format::size(group.safe)
+            )));
         }
-        out.push_str(&line);
-        out.push('\n');
+        lines.push(ui::row(2, &fields));
     }
 
+    let item_row = |bytes, path: &Path, detail: String| {
+        let mut fields = vec![
+            ui::highlight(format!("{:>9}", format::size(bytes))),
+            ui::path(format::tilde(path, home)),
+        ];
+        // Wrap long explanations while keeping paths copyable.
+        let room = width.saturating_sub(4);
+        if format::width(&detail) <= room {
+            fields.push(ui::muted(detail));
+            ui::row(2, &fields)
+        } else {
+            let mut line = ui::row(2, &fields);
+            for part in ui::wrap(&detail, room) {
+                line.push_str(&format!("\n    {}", ui::muted(part)));
+            }
+            line
+        }
+    };
     let mut safe: Vec<(&rules::Category, &model::Item)> = Vec::new();
     let mut stale: Vec<(&rules::Category, &model::Item)> = Vec::new();
     for category in &Category::ALL {
@@ -430,90 +486,145 @@ fn print_report(
             }
         }
     }
-    for (title, list, color) in [
-        ("Safe to clean", &mut safe, Color::Green),
-        ("Untouched for 3+ months", &mut stale, Color::Yellow),
+    for (title, list, is_safe) in [
+        ("Safe to clean", &mut safe, true),
+        ("Untouched for 3+ months", &mut stale, false),
     ] {
         if list.is_empty() {
             continue;
         }
         list.sort_by_key(|(_, item)| std::cmp::Reverse(item.size));
-        let sum: u64 = list.iter().map(|(_, item)| item.size).sum();
-        out.push_str(&format!(
-            "\n{}  {}\n",
-            title.bold(),
-            format::size(sum).color(color)
-        ));
+        let amount = format::size(list.iter().map(|(_, item)| item.size).sum());
+        let amount = if is_safe {
+            ui::success(amount)
+        } else {
+            ui::warning(amount)
+        };
+        lines.push(String::new());
+        lines.push(ui::row(0, &[ui::heading(title), amount]));
         for (category, item) in list.iter().take(top) {
-            out.push_str(&format!(
-                "  {:>9}  {}  {}\n",
-                format::size(item.size),
-                format::tilde(&item.path, home),
-                format!("{} · {}", scan.label(**category), item.reason).dimmed()
+            lines.push(item_row(
+                item.size,
+                &item.path,
+                format!("{} · {}", scan.label(**category), item.reason),
             ));
         }
     }
 
+    let inactive = report
+        .group(Category::Developer)
+        .items
+        .iter()
+        .filter_map(|item| {
+            if item.protected || !item.stale(report.now) {
+                return None;
+            }
+            scan.inactivity(&item.path, report.now)
+                .map(|reason| (item, reason))
+        })
+        .take(top)
+        .collect::<Vec<_>>();
+    if !inactive.is_empty() {
+        lines.push(String::new());
+        for part in ui::wrap("Possibly inactive development environments", width) {
+            lines.push(ui::heading(part).to_string());
+        }
+        for (item, why) in inactive {
+            lines.push(item_row(
+                item.size,
+                &item.path,
+                format!("{} · {} · {}", item.safety.label(), why, item.reason),
+            ));
+        }
+    }
+    let protected: Vec<_> = report
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .filter(|item| item.protected && !item.loose)
+        .collect();
+    if !protected.is_empty() {
+        lines.push(String::new());
+        lines.push(ui::heading("Protected").to_string());
+        for item in protected.iter().take(top) {
+            let detail = scan.rebuild_hint(&item.path).map_or_else(
+                || item.reason.to_string(),
+                |hint| format!("{} · {hint}", item.reason),
+            );
+            lines.push(item_row(item.size, &item.path, detail));
+        }
+    }
+
+    match duplicates {
+        None => lines.push(ui::muted("Duplicate verification disabled.").to_string()),
+        Some(d) if d.incomplete => {
+            lines.push(ui::warning("Duplicate verification incomplete.").to_string())
+        }
+        _ => {}
+    }
     if let Some(duplicates) = duplicates.filter(|found| !found.groups.is_empty()) {
-        out.push_str(&format!(
-            "\n{}  {}\n",
-            "Duplicates".bold(),
-            format!("{} in extra copies", format::size(duplicates.wasted())).yellow()
+        lines.push(String::new());
+        lines.push(ui::row(
+            0,
+            &[
+                ui::heading("Duplicates"),
+                ui::warning(format!(
+                    "{} in extra copies",
+                    format::size(duplicates.wasted())
+                )),
+            ],
         ));
         for group in duplicates.groups.iter().take(top) {
-            out.push_str(&format!(
-                "  {:>9}  {}  {}\n",
-                format::size(group.wasted()),
-                format::tilde(&group.paths[0], home),
+            lines.push(item_row(
+                group.wasted(),
+                &group.paths[0],
                 format!(
                     "{} copies of {}",
                     group.paths.len(),
                     format::size(group.size)
-                )
-                .dimmed()
+                ),
             ));
             const SHOWN: usize = 4;
             for copy in group.paths.iter().skip(1).take(SHOWN) {
-                out.push_str(&format!(
-                    "  {:>9}  {}\n",
-                    "",
-                    format::tilde(copy, home).dimmed()
-                ));
+                lines.push(format!("    {}", ui::path(format::tilde(copy, home))));
             }
             if group.paths.len() > SHOWN + 1 {
-                out.push_str(&format!(
-                    "  {:>9}  {}\n",
-                    "",
-                    format!("and {} more", group.paths.len() - SHOWN - 1).dimmed()
+                lines.push(format!(
+                    "    {}",
+                    ui::muted(format!("and {} more", group.paths.len() - SHOWN - 1))
                 ));
             }
         }
     }
 
-    out.push('\n');
+    lines.push(String::new());
     let unreadable = scan.unreadable();
     if unreadable > 0 {
-        out.push_str(&format!(
-            "{}\n",
-            format!(
-                "{} folders could not be read; {} to include them.",
-                format::count(unreadable),
-                unreadable_hint()
-            )
-            .yellow()
-        ));
+        let message = format!(
+            "{} folders could not be read. To include them, {}.",
+            format::count(unreadable),
+            unreadable_hint()
+        );
+        for line in ui::wrap(&message, width) {
+            lines.push(ui::warning(line).to_string());
+        }
     }
-    out.push_str(&format!(
-        "{}\n",
-        format!(
-            "Scanned {} files ({}) in {:.1}s. Run lla scan in a terminal to clean up interactively.",
-            format::count(scan.files()),
-            format::size(scan.scanned_bytes()),
-            scan.elapsed.as_secs_f64()
-        )
-        .dimmed()
-    ));
-    print!("{out}");
+    let summary = format!(
+        "Scanned {} files ({}) in {:.1}s.",
+        format::count(scan.files()),
+        format::size(scan.scanned_bytes()),
+        scan.elapsed.as_secs_f64()
+    );
+    for line in ui::wrap(&summary, width) {
+        lines.push(ui::label(line).to_string());
+    }
+    for line in ui::wrap(
+        "Run lla scan in a terminal to clean up interactively.",
+        width,
+    ) {
+        lines.push(ui::muted(line).to_string());
+    }
+    println!("{}", lines.join("\n"));
 }
 
 fn print_json(
@@ -521,6 +632,7 @@ fn print_json(
     report: &Report,
     duplicates: Option<&Duplicates>,
     top: usize,
+    usage: &baseline::Results,
 ) -> Result<()> {
     use serde_json::json;
     let categories: Vec<_> = report
@@ -533,14 +645,25 @@ fn print_json(
                 .iter()
                 .take(top)
                 .map(|item| {
+                    let inactivity = if !item.protected
+                        && category == Category::Developer
+                        && item.stale(report.now)
+                    {
+                        scan.inactivity(&item.path, report.now)
+                    } else {
+                        None
+                    };
                     json!({
-                        "path": item.path,
+                        "path": item.path.to_string_lossy(),
                         "bytes": item.size,
                         "files": item.files,
                         "modified": item.newest,
                         "safety": item.safety.key(),
                         "reason": item.reason,
+                        "rebuild":scan.rebuild_hint(&item.path),
                         "stale": item.stale(report.now),
+                        "possibly_inactive": inactivity.is_some(),
+                        "inactivity_reason": inactivity,
                         "protected": item.protected,
                         "loose_files": item.loose,
                         "label": item.label,
@@ -565,12 +688,13 @@ fn print_json(
             "used": volume.used(),
             "free": volume.free,
         })),
-        "roots": scan.roots.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "roots": scan.roots.iter().map(|(path, _)| path.to_string_lossy()).collect::<Vec<_>>(),
         "scanned_bytes": scan.scanned_bytes(),
         "files": scan.files(),
         "unreadable_folders": scan.unreadable(),
         "elapsed_ms": scan.elapsed.as_millis() as u64,
         "safe_bytes": report.safe_total(),
+        "duplicate_verification": match duplicates {None=>"disabled",Some(d) if d.incomplete=>"incomplete",Some(_)=>"complete"},
         "categories": categories,
     });
     if let Some(duplicates) = duplicates {
@@ -582,10 +706,15 @@ fn print_json(
                 json!({
                     "bytes": group.size,
                     "wasted_bytes": group.wasted(),
-                    "paths": group.paths,
+                    "paths": group.paths.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),
                 })
             })
             .collect();
+    }
+    if let (Some(out), serde_json::Value::Object(extra)) =
+        (value.as_object_mut(), serde_json::to_value(usage)?)
+    {
+        out.extend(extra);
     }
     let text =
         serde_json::to_string_pretty(&value).map_err(|error| LlaError::Other(error.to_string()))?;

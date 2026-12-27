@@ -1,225 +1,125 @@
 use crate::config::Config;
 use crate::error::Result;
 use crate::plugin::PluginManager;
-use colored::*;
+use crate::scan::format::{fit, width};
+use crate::theme::report;
 use dialoguer::MultiSelect;
-use lla_plugin_utils::ui::components::{BoxComponent, BoxStyle, LlaDialoguerTheme};
 use std::collections::HashSet;
 
-fn term_width() -> usize {
-    terminal_size::terminal_size()
-        .map(|(w, _)| w.0 as usize)
-        .unwrap_or(80)
-}
-
-fn truncate_desc(desc: &str, max: usize) -> String {
-    if desc.len() <= max {
-        desc.to_string()
-    } else if max > 1 {
-        format!("{}…", &desc[..max - 1])
-    } else {
-        String::new()
-    }
+fn empty_plugins() {
+    println!("  {}", report::muted("No plugins installed."));
+    println!(
+        "  Run {} to get started.",
+        report::highlight("lla install --help")
+    );
 }
 
 pub fn list_plugins(plugin_manager: &mut PluginManager) -> Result<()> {
-    let plugins: Vec<(String, String, String)> =
-        plugin_manager.list_plugins().into_iter().collect();
-
+    let mut plugins = plugin_manager.list_plugins();
+    println!("{}", report::heading("Installed plugins"));
     if plugins.is_empty() {
-        let content = format!(
-            "  {}  No plugins installed.\n\n     Run {} to get started.",
-            "ℹ".cyan().bold(),
-            "lla install --help".yellow().bold()
-        );
-        let output = BoxComponent::new(content)
-            .style(BoxStyle::Rounded)
-            .title(format!("{}", "Plugins".cyan().bold()))
-            .padding(1)
-            .render();
-        println!("{}", output);
+        empty_plugins();
         return Ok(());
     }
-
-    let mut enabled: Vec<&(String, String, String)> = Vec::new();
-    let mut disabled: Vec<&(String, String, String)> = Vec::new();
-
-    for plugin in &plugins {
-        if plugin_manager.enabled_plugins.contains(&plugin.0) {
-            enabled.push(plugin);
-        } else {
-            disabled.push(plugin);
-        }
-    }
-
-    let max_name_width = plugins
+    plugins.sort();
+    let (enabled, disabled): (Vec<_>, Vec<_>) = plugins
         .iter()
-        .map(|(name, _, _)| name.len())
-        .max()
-        .unwrap_or(0);
-    let max_ver_width = plugins
-        .iter()
-        .map(|(_, ver, _)| ver.len() + 1)
-        .max()
-        .unwrap_or(0);
-
-    // box borders (2) + box padding (2) + indent (6) + name + 2 + ver + 2 + sep (1) + 2
-    let fixed_cols = 2 + 2 + 6 + max_name_width + 2 + max_ver_width + 2 + 1 + 2;
-    let tw = term_width();
-    let desc_budget = tw.saturating_sub(fixed_cols);
-
-    let mut lines: Vec<String> = Vec::new();
-
-    if !enabled.is_empty() {
-        lines.push(format!(
-            "  {} {}",
-            "●".bright_green(),
-            format!("Enabled ({})", enabled.len()).bright_green().bold()
-        ));
-        lines.push(String::new());
-
-        for (name, version, desc) in &enabled {
-            let padded_name = format!("{:<width$}", name, width = max_name_width);
-            let padded_ver = format!("v{:<width$}", version, width = max_ver_width - 1);
-            let desc_text = truncate_desc(desc, desc_budget);
-            lines.push(format!(
-                "      {}  {}  {}  {}",
-                padded_name.cyan().bold(),
-                padded_ver.bright_black(),
-                "│".bright_black(),
-                desc_text,
-            ));
+        .partition(|(name, _, _)| plugin_manager.enabled_plugins.contains(name));
+    let available = report::width().saturating_sub(4);
+    for (status, group) in [("Enabled", enabled), ("Disabled", disabled)] {
+        if group.is_empty() {
+            continue;
+        }
+        println!(
+            "\n{} {}",
+            report::label(status),
+            report::muted(format!("({})", group.len()))
+        );
+        for (name, version, description) in group {
+            println!(
+                "  {} {}",
+                report::highlight(report::plain(name)),
+                report::muted(format!("v{}", report::plain(version)))
+            );
+            for line in report::wrap(&report::plain(description), available) {
+                println!("    {}", report::text(line));
+            }
         }
     }
-
-    if !enabled.is_empty() && !disabled.is_empty() {
-        lines.push(String::new());
-        let separator_width = tw.saturating_sub(2 + 2 + 6 + 2).min(60);
-        lines.push(format!(
-            "      {}",
-            "·".repeat(separator_width).bright_black()
-        ));
-        lines.push(String::new());
-    }
-
-    if !disabled.is_empty() {
-        lines.push(format!(
-            "  {} {}",
-            "○".bright_black(),
-            format!("Disabled ({})", disabled.len())
-                .bright_black()
-                .bold()
-        ));
-        lines.push(String::new());
-
-        for (name, version, desc) in &disabled {
-            let padded_name = format!("{:<width$}", name, width = max_name_width);
-            let padded_ver = format!("v{:<width$}", version, width = max_ver_width - 1);
-            let desc_text = truncate_desc(desc, desc_budget);
-            lines.push(format!(
-                "      {}  {}  {}  {}",
-                padded_name.bright_black(),
-                padded_ver.bright_black(),
-                "│".bright_black(),
-                desc_text.bright_black(),
-            ));
-        }
-    }
-
-    let content = lines.join("\n");
-    let output = BoxComponent::new(content)
-        .style(BoxStyle::Rounded)
-        .title(format!("{}", "Installed Plugins".cyan().bold()))
-        .padding(1)
-        .render();
-    println!("{}", output);
-
-    let total = plugins.len();
-    let en = enabled.len();
-    let dis = disabled.len();
-    println!(
-        "  {}  {} {} {} {}",
-        "∑".bright_black(),
-        format!("{} enabled", en).bright_green(),
-        "·".bright_black(),
-        format!("{} disabled", dis).bright_black(),
-        format!("· {} total", total).bright_black()
-    );
-    println!();
-
     Ok(())
 }
 
-pub fn use_plugins(plugin_manager: &mut PluginManager) -> Result<()> {
-    let plugins: Vec<(String, String, String)> =
-        plugin_manager.list_plugins().into_iter().collect();
+// A variation selector can make a sequence wider than the sum of its
+// scalar widths. Verify the clipped text before letting Dialoguer draw it.
+fn choice_part(text: &str, columns: usize) -> String {
+    let mut clipped = fit(text, columns);
+    if columns > 0 && width(&clipped) > columns {
+        clipped.pop();
+        while width(&clipped) >= columns {
+            clipped.pop();
+        }
+        clipped.push('…');
+    }
+    clipped
+}
 
+// Dialoguer moves the cursor by one row per item. Keep each option within
+// the terminal width, including for descriptions containing wide characters.
+fn choice(
+    name: &str,
+    version: &str,
+    description: &str,
+    name_width: usize,
+    available: usize,
+) -> String {
+    let name = report::plain(name);
+    let version = format!("v{}", report::plain(version));
+    let used = name_width + 2 + width(&version);
+    if used > available {
+        return report::highlight(choice_part(&name, available)).to_string();
+    }
+    let padding = " ".repeat(name_width.saturating_sub(width(&name)));
+    let mut item = format!(
+        "{}{padding}  {}",
+        report::highlight(name),
+        report::muted(version)
+    );
+    if available > used + 4 && !description.is_empty() {
+        let description = choice_part(&report::plain(description), available - used - 2);
+        item.push_str(&format!("  {}", report::text(description)));
+    }
+    item
+}
+
+pub fn use_plugins(plugin_manager: &mut PluginManager) -> Result<()> {
+    let mut plugins = plugin_manager.list_plugins();
+    println!("{}", report::heading("Plugin manager"));
     if plugins.is_empty() {
-        let content = format!(
-            "  {}  No plugins installed.\n\n     Run {} to get started.",
-            "ℹ".cyan().bold(),
-            "lla install --help".yellow().bold()
-        );
-        let output = BoxComponent::new(content)
-            .style(BoxStyle::Rounded)
-            .title(format!("{}", "Plugin Manager".cyan().bold()))
-            .padding(1)
-            .render();
-        println!("{}", output);
+        empty_plugins();
         return Ok(());
     }
+    plugins.sort();
+    for line in report::wrap(
+        "Space to toggle · Enter to confirm · Esc to cancel",
+        report::width().saturating_sub(2),
+    ) {
+        println!("  {}", report::muted(line));
+    }
 
-    let header_content = format!(
-        "  Toggle plugins on/off for {}.\n  {} to toggle  {}  {} to confirm  {}  {} to cancel",
-        "lla".cyan().bold(),
-        "⟨Space⟩".bright_white().bold(),
-        "·".bright_black(),
-        "⟨Enter⟩".bright_white().bold(),
-        "·".bright_black(),
-        "⟨Esc⟩".bright_black(),
-    );
-    let header = BoxComponent::new(header_content)
-        .style(BoxStyle::Rounded)
-        .title(format!("{}", "Plugin Manager".cyan().bold()))
-        .padding(1)
-        .render();
-    println!("{}", header);
-
-    let max_name_width = plugins
+    let name_width = plugins
         .iter()
-        .map(|(name, _, _)| name.len())
+        .map(|(name, _, _)| width(&report::plain(name)))
         .max()
-        .unwrap_or(0);
-    let max_ver_width = plugins
-        .iter()
-        .map(|(_, ver, _)| ver.len() + 1)
-        .max()
-        .unwrap_or(0);
-
-    // Account for multiselect prefix (pointer + checkbox + spaces ~8) + name + ver + sep
-    let tw = term_width();
-    let fixed_cols = 8 + max_name_width + 2 + max_ver_width + 2 + 1 + 2;
-    let desc_budget = tw.saturating_sub(fixed_cols);
-
+        .unwrap_or_default();
+    let available = report::width().saturating_sub(8);
     let plugin_names: Vec<String> = plugins
         .iter()
-        .map(|(name, version, desc)| {
-            let padded_name = format!("{:<width$}", name, width = max_name_width);
-            let padded_ver = format!("v{:<width$}", version, width = max_ver_width - 1);
-            let desc_text = truncate_desc(desc, desc_budget);
-            format!(
-                "{}  {}  {}  {}",
-                padded_name.cyan().bold(),
-                padded_ver.bright_black(),
-                "│".bright_black(),
-                desc_text
-            )
-        })
+        .map(|(name, version, desc)| choice(name, version, desc, name_width, available))
         .collect();
 
     let old_enabled: HashSet<String> = plugin_manager.enabled_plugins.clone();
 
-    let theme = LlaDialoguerTheme::default();
+    let theme = report::dialog();
     let selections = MultiSelect::with_theme(&theme)
         .with_prompt("Select plugins to enable")
         .items(&plugin_names)
@@ -245,56 +145,24 @@ pub fn use_plugins(plugin_manager: &mut PluginManager) -> Result<()> {
         }
     }
 
-    let newly_enabled: Vec<&String> = new_enabled
-        .iter()
-        .filter(|name| !old_enabled.contains(*name))
+    let mut enabled: Vec<_> = new_enabled
+        .difference(&old_enabled)
+        .map(|s| report::plain(s))
         .collect();
-    let newly_disabled: Vec<&String> = old_enabled
-        .iter()
-        .filter(|name| !new_enabled.contains(*name))
+    let mut disabled: Vec<_> = old_enabled
+        .difference(&new_enabled)
+        .map(|s| report::plain(s))
         .collect();
-
-    println!();
-    if newly_enabled.is_empty() && newly_disabled.is_empty() {
-        println!(
-            "  {}  {}",
-            "·".bright_black(),
-            "No changes made.".bright_black()
-        );
+    if enabled.is_empty() && disabled.is_empty() {
+        println!("  {}", report::muted("No changes made."));
     } else {
-        let mut summary_lines: Vec<String> = Vec::new();
-
-        if !newly_enabled.is_empty() {
-            let names: Vec<String> = newly_enabled
-                .iter()
-                .map(|n| n.cyan().bold().to_string())
-                .collect();
-            summary_lines.push(format!(
-                "  {}  {}  {}",
-                "●".bright_green().bold(),
-                "Enabled".bright_green().bold(),
-                names.join(&format!("  {}  ", "·".bright_black()))
-            ));
+        println!("\n{}", report::heading("Changes"));
+        for (key, names) in [("Enabled", &mut enabled), ("Disabled", &mut disabled)] {
+            if !names.is_empty() {
+                names.sort();
+                println!("{}", report::field(key, names.join(", ")));
+            }
         }
-        if !newly_disabled.is_empty() {
-            let names: Vec<String> = newly_disabled
-                .iter()
-                .map(|n| n.bright_black().to_string())
-                .collect();
-            summary_lines.push(format!(
-                "  {}  {}  {}",
-                "○".bright_black(),
-                "Disabled".bright_black().bold(),
-                names.join(&format!("  {}  ", "·".bright_black()))
-            ));
-        }
-
-        let summary = BoxComponent::new(summary_lines.join("\n"))
-            .style(BoxStyle::Rounded)
-            .title(format!("{}", "Changes".cyan().bold()))
-            .padding(1)
-            .render();
-        println!("{}", summary);
     }
 
     Ok(())
@@ -311,4 +179,17 @@ pub fn handle_plugin_action(
     let requested = std::collections::HashSet::from([resolved_plugin.clone()]);
     plugin_manager.discover_plugin_paths_named(&config.plugin_search_paths(None), &requested)?;
     plugin_manager.perform_plugin_action(&resolved_plugin, action, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_choices_fit_without_slicing_utf8() {
+        for columns in 1..=80 {
+            let item = choice("測試", "3.1", "🗂️ my folder と資料", 4, columns);
+            assert!(width(&console::strip_ansi_codes(&item)) <= columns);
+        }
+    }
 }

@@ -22,6 +22,7 @@ const CHUNK: usize = 1024 * 1024;
 pub struct Group {
     /// Bytes each copy takes on disk.
     pub size: u64,
+    pub digest: [u8; 32],
     /// Every copy, sorted by path.
     pub paths: Vec<PathBuf>,
 }
@@ -40,6 +41,7 @@ pub struct Progress {
     /// Bytes the full comparison has to read; 0 until the quick pass is done.
     pub total: AtomicU64,
     cancel: AtomicBool,
+    pub incomplete: AtomicBool,
 }
 
 impl Progress {
@@ -56,6 +58,7 @@ impl Progress {
 pub struct Duplicates {
     /// Largest waste first.
     pub groups: Vec<Group>,
+    pub incomplete: bool,
 }
 
 impl Duplicates {
@@ -67,19 +70,14 @@ impl Duplicates {
         self.groups.iter().map(|group| group.paths.len()).sum()
     }
 
-    pub fn group_of(&self, path: &Path) -> Option<&Group> {
-        self.groups
-            .iter()
-            .find(|group| group.paths.iter().any(|copy| copy == path))
-    }
-
     /// Whether `path` can be marked and still leave a copy of its file unmarked.
     pub fn may_mark(&self, path: &Path, is_marked: impl Fn(&Path) -> bool) -> bool {
-        self.group_of(path).is_none_or(|group| {
-            group
-                .paths
-                .iter()
-                .any(|copy| copy != path && !is_marked(copy))
+        self.groups.iter().all(|group| {
+            !group.paths.iter().any(|p| p.starts_with(path))
+                || group
+                    .paths
+                    .iter()
+                    .any(|copy| !copy.starts_with(path) && !copy.ancestors().any(&is_marked))
         })
     }
 
@@ -91,14 +89,41 @@ impl Duplicates {
             let all = group
                 .paths
                 .iter()
-                .all(|copy| targets.iter().any(|target| &target.path == copy));
+                .all(|copy| targets.iter().any(|target| copy.starts_with(&target.path)));
             if all {
                 let keep = &group.paths[0];
-                targets.retain(|target| &target.path != keep);
+                targets.retain(|target| !keep.starts_with(&target.path));
                 kept.push(keep.clone());
             }
         }
         kept
+    }
+
+    /// A survivor outside this batch must still contain the originally verified bytes.
+    pub fn verify_survivors(&self, path: &Path, batch: &[Target]) -> Result<(), String> {
+        for group in &self.groups {
+            if !group.paths.iter().any(|p| p.starts_with(path)) {
+                continue;
+            }
+            let outside = |p: &Path| !batch.iter().any(|target| p.starts_with(&target.path));
+            let intact = |p: &Path| {
+                fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+                    && p.canonicalize().is_ok_and(|actual| {
+                        super::simplify(actual) == super::simplify(p.to_path_buf())
+                    })
+                    && full_hash(p, &Progress::default()).is_ok_and(|digest| digest == group.digest)
+            };
+            if !group.paths.iter().any(|p| outside(p) && intact(p))
+                || !group
+                    .paths
+                    .iter()
+                    .filter(|p| p.starts_with(path))
+                    .all(|p| intact(p))
+            {
+                return Err("a duplicate or its last surviving copy changed, rescan first".into());
+            }
+        }
+        Ok(())
     }
 
     /// Drops copies at or under `removed`, and groups left with one copy.
@@ -111,12 +136,13 @@ impl Duplicates {
         self.groups.retain(|group| group.paths.len() > 1);
     }
 
-    /// Keeps only copies that are still on disk.
-    pub fn prune_missing(&mut self) {
-        for group in &mut self.groups {
-            group.paths.retain(|copy| copy.exists());
-        }
-        self.groups.retain(|group| group.paths.len() > 1);
+    /// Preserve groups until the next scan. A disappearing survivor must
+    /// never silently turn a protected last copy into an ordinary file.
+    pub fn check_presence(&mut self) {
+        self.incomplete |= self
+            .groups
+            .iter()
+            .any(|g| g.paths.iter().any(|p| !p.is_file()));
     }
 }
 
@@ -158,7 +184,7 @@ impl Walk<'_> {
             }
             return;
         }
-        if node.tag != 0 || is_repository(node) {
+        if node.tag != 0 || node.repository || is_repository(node) {
             return;
         }
         for child in &node.children {
@@ -248,14 +274,19 @@ pub fn find(candidates: Vec<(PathBuf, u64)>, progress: &Progress) -> Vec<Group> 
     let narrowed: Vec<(u64, u64, Vec<PathBuf>)> = same_size
         .into_par_iter()
         .flat_map_iter(|(size, paths)| {
-            let keyed: Vec<((u64, [u8; 32]), PathBuf)> = without_links(paths)
+            let keyed: Vec<((u64, [u8; 32]), PathBuf)> = without_links(paths, progress)
                 .into_iter()
                 .filter_map(|path| {
                     if progress.cancelled() {
                         return None;
                     }
-                    let len = fs::metadata(&path).ok()?.len();
-                    let hash = edge_hash(&path, len).ok()?;
+                    let checked = fs::metadata(&path).and_then(|meta| {
+                        edge_hash(&path, meta.len()).map(|hash| (meta.len(), hash))
+                    });
+                    let Ok((len, hash)) = checked else {
+                        progress.incomplete.store(true, Ordering::Relaxed);
+                        return None;
+                    };
                     Some(((len, hash), path))
                 })
                 .collect();
@@ -283,7 +314,10 @@ pub fn find(candidates: Vec<(PathBuf, u64)>, progress: &Progress) -> Vec<Group> 
     let hashed: Vec<((usize, [u8; 32]), PathBuf)> = jobs
         .into_par_iter()
         .filter_map(|(index, path)| {
-            let hash = full_hash(&path, progress).ok()?;
+            let Ok(hash) = full_hash(&path, progress) else {
+                progress.incomplete.store(true, Ordering::Relaxed);
+                return None;
+            };
             Some(((index, hash), path))
         })
         .collect();
@@ -293,9 +327,10 @@ pub fn find(candidates: Vec<(PathBuf, u64)>, progress: &Progress) -> Vec<Group> 
 
     let mut groups: Vec<Group> = split(hashed)
         .into_iter()
-        .map(|((index, _), mut paths)| {
+        .map(|((index, digest), mut paths)| {
             paths.sort();
             Group {
+                digest,
                 size: narrowed[index].0,
                 paths,
             }
@@ -321,7 +356,7 @@ fn split<K: Hash + Eq>(keyed: Vec<(K, PathBuf)>) -> Vec<(K, Vec<PathBuf>)> {
 }
 
 /// Hard links are one file with several names; removing one frees nothing.
-fn without_links(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+fn without_links(paths: Vec<PathBuf>, progress: &Progress) -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -331,12 +366,16 @@ fn without_links(paths: Vec<PathBuf>) -> Vec<PathBuf> {
             .filter(|path| {
                 fs::metadata(path)
                     .map(|meta| seen.insert((meta.dev(), meta.ino())))
-                    .unwrap_or(false)
+                    .unwrap_or_else(|_| {
+                        progress.incomplete.store(true, Ordering::Relaxed);
+                        false
+                    })
             })
             .collect()
     }
     #[cfg(not(unix))]
     {
+        let _ = progress;
         paths
     }
 }
@@ -444,7 +483,9 @@ mod tests {
             PathBuf::from("/z/a"),
         ];
         let mut dupes = Duplicates {
+            incomplete: false,
             groups: vec![Group {
+                digest: [0; 32],
                 size: 10,
                 paths: copies.clone(),
             }],
@@ -470,6 +511,43 @@ mod tests {
         assert_eq!(dupes.groups[0].paths.len(), 2);
         dupes.forget(&[PathBuf::from("/z/a")]);
         assert!(dupes.groups.is_empty());
+    }
+
+    #[test]
+    fn parent_batches_retain_an_unchanged_survivor() {
+        let home = tempfile::tempdir().unwrap();
+        let root = super::super::simplify(home.path().canonicalize().unwrap());
+        let paths = [root.join("a/copy"), root.join("b/copy")];
+        for file in &paths {
+            write(file, b"same");
+        }
+        let mut dupes = Duplicates {
+            groups: vec![Group {
+                size: 4,
+                digest: full_hash(&paths[0], &Progress::default()).unwrap(),
+                paths: paths.to_vec(),
+            }],
+            incomplete: false,
+        };
+        let mut batch = paths
+            .iter()
+            .map(|p| Target {
+                path: p.parent().unwrap().to_owned(),
+                size: 4,
+                permanent: false,
+            })
+            .collect::<Vec<_>>();
+        assert!(!dupes.may_mark(&batch[1].path, |p| p == batch[0].path));
+        assert!(dupes.verify_survivors(&batch[1].path, &batch).is_err());
+        assert_eq!(dupes.keep_one(&mut batch), [paths[0].clone()]);
+        assert_eq!(batch.len(), 1);
+        assert!(dupes.verify_survivors(&batch[0].path, &batch).is_ok());
+        fs::write(&paths[0], b"edit").unwrap();
+        assert!(dupes.verify_survivors(&batch[0].path, &batch).is_err());
+        fs::remove_file(&paths[0]).unwrap();
+        dupes.check_presence();
+        assert!(dupes.incomplete);
+        assert!(dupes.verify_survivors(&batch[0].path, &batch).is_err());
     }
 
     #[test]

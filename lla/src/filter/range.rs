@@ -1,5 +1,9 @@
 use crate::error::{LlaError, Result};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use jiff::{
+    civil::{Date, DateTime},
+    tz::TimeZone,
+    Timestamp,
+};
 use serde::Serialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -417,45 +421,59 @@ fn parse_duration(token: &str) -> Result<Option<Duration>> {
 }
 
 fn parse_absolute_datetime(input: &str) -> Result<SystemTime> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(input) {
-        return datetime_to_system_time(dt.with_timezone(&Utc));
-    }
-
-    let naive_formats = [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-    ];
-
-    for fmt in naive_formats {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(input, fmt) {
-            let dt = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-            return datetime_to_system_time(dt);
-        }
-    }
-
-    if let Ok(date) = NaiveDate::parse_from_str(input, "%Y-%m-%d") {
-        if let Some(naive) = date.and_hms_opt(0, 0, 0) {
-            let dt = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-            return datetime_to_system_time(dt);
-        }
-    }
-
-    Err(LlaError::Parse(format!(
+    // An explicit offset selects an instant. Unqualified dates and times
+    // have always used UTC, even when long listings show local time.
+    let instant = input.parse::<Timestamp>().or_else(|_| {
+        let naive = ["%F %T", "%F %R", "%FT%T", "%FT%R"]
+            .iter()
+            .find_map(|fmt| DateTime::strptime(fmt, input).ok())
+            .map(Ok)
+            .unwrap_or_else(|| Date::strptime("%F",input).map(|date|date.at(0,0,0,0)))?;
+        naive.to_zoned_datetime(TimeZone::UTC).map(|dt|dt.timestamp())
+    }).map_err(|_| LlaError::Parse(format!(
         "Unable to parse date/time '{}'. Use ISO8601 or relative durations (e.g., 2023-01-01, 2023-01-01T12:00, 7d, <3h).",
         input
-    )))
-}
-
-fn datetime_to_system_time(dt: DateTime<Utc>) -> Result<SystemTime> {
-    if dt.timestamp() < 0 {
+    )))?;
+    if instant < Timestamp::UNIX_EPOCH {
         return Err(LlaError::Parse(
             "Dates before 1970-01-01 are not supported".to_string(),
         ));
     }
+    SystemTime::try_from(instant)
+        .map_err(|_| LlaError::Parse(format!("Date is out of range: {input}")))
+}
 
-    let secs = dt.timestamp() as u64;
-    let nanos = dt.timestamp_subsec_nanos() as u64;
-    Ok(UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_nanos(nanos))
+#[cfg(test)]
+mod absolute_time_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_dates_preserve_utc_and_offsets() {
+        for input in [
+            "1970-01-02",
+            "1970-01-02 00:00",
+            "1970-01-02T00:00",
+            "1970-01-02 00:00:00",
+            "1970-01-02T00:00:00Z",
+            "1970-01-02T02:00:00+02:00",
+        ] {
+            assert_eq!(
+                parse_absolute_datetime(input).unwrap(),
+                UNIX_EPOCH + Duration::from_secs(86400),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            parse_absolute_datetime("1970-01-01T00:00:00.123Z").unwrap(),
+            UNIX_EPOCH + Duration::from_millis(123)
+        );
+        for invalid in [
+            "1969-12-31T23:59:59Z",
+            "1969-12-31T23:59:59.999Z",
+            "2026-02-29",
+            "2025-01-01 garbage",
+        ] {
+            assert!(parse_absolute_datetime(invalid).is_err(), "{invalid}");
+        }
+    }
 }

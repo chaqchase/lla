@@ -14,7 +14,7 @@ use std::time::UNIX_EPOCH;
 /// It keeps memory flat on homes with millions of files.
 pub const MIN_FILE: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Node {
     pub name: Box<OsStr>,
     /// Bytes on disk, including everything below.
@@ -25,6 +25,12 @@ pub struct Node {
     pub dir: bool,
     /// 1-based index into the build-artifact table, 0 when none.
     pub tag: u8,
+    /// Flags captured before small files (including linked worktree pointers) are folded away.
+    pub repository: bool,
+    pub contains_repository: bool,
+    pub project: bool,
+    pub uncertain: bool,
+    pub incomplete: bool,
     /// Folders below this one that could not be read.
     pub unreadable: u64,
     /// Bytes and count of the small files not kept as children.
@@ -42,26 +48,15 @@ impl Node {
             files: 1,
             newest: modified,
             dir: false,
-            tag: 0,
-            unreadable: 0,
-            small: 0,
-            small_count: 0,
-            children: Vec::new(),
+            ..Self::default()
         }
     }
 
     pub fn empty_dir(name: &OsStr) -> Self {
         Self {
             name: name.into(),
-            size: 0,
-            files: 0,
-            newest: 0,
             dir: true,
-            tag: 0,
-            unreadable: 0,
-            small: 0,
-            small_count: 0,
-            children: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -155,7 +150,7 @@ impl Progress {
     }
 }
 
-pub fn allocated(meta: &Metadata) -> u64 {
+fn allocated(meta: &Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -185,15 +180,80 @@ fn device(_meta: &Metadata) -> Option<u64> {
     None
 }
 
+#[cfg(windows)]
+fn windows_file(path: &Path) -> std::io::Result<(u64, Option<(u64, u64)>)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_STANDARD_INFO,
+    };
+    // Attribute-only handles avoid reading file data and requesting hydration.
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let handle = file.as_raw_handle();
+    // SAFETY: the File keeps handle alive. Both output buffers match their
+    // declared API layouts and are read only after the call succeeds.
+    unsafe {
+        let mut info = std::mem::MaybeUninit::<FILE_STANDARD_INFO>::uninit();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = info.assume_init();
+        let id = if info.NumberOfLinks > 1 {
+            let mut identity = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            if GetFileInformationByHandle(handle, identity.as_mut_ptr()) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let identity = identity.assume_init();
+            Some((
+                u64::from(identity.dwVolumeSerialNumber),
+                (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow),
+            ))
+        } else {
+            None
+        };
+        Ok((info.AllocationSize.max(0) as u64, id))
+    }
+}
+
 struct Walker<'a> {
     progress: &'a Progress,
     device: Option<u64>,
     /// (device, inode) of hard-linked files already counted.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     seen: DashSet<(u64, u64)>,
 }
 
 impl Walker<'_> {
+    fn file_size(
+        &self,
+        _folder: &Path,
+        _name: &OsStr,
+        meta: &Metadata,
+    ) -> std::io::Result<Option<u64>> {
+        if meta.file_type().is_symlink() {
+            return Ok(Some(0));
+        }
+        #[cfg(windows)]
+        {
+            let (bytes, id) = windows_file(&_folder.join(_name))?;
+            Ok(id.is_none_or(|key| self.seen.insert(key)).then_some(bytes))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(self.first_sighting(meta).then(|| allocated(meta)))
+        }
+    }
+
+    #[cfg(not(windows))]
     fn first_sighting(&self, meta: &Metadata) -> bool {
         #[cfg(unix)]
         {
@@ -217,6 +277,7 @@ impl Walker<'_> {
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(_) => {
+                node.incomplete = true;
                 node.unreadable = 1;
                 self.progress.unreadable.fetch_add(1, Ordering::Relaxed);
                 return node;
@@ -226,23 +287,73 @@ impl Walker<'_> {
         let mut names = Vec::new();
         let mut subdirs = Vec::new();
         let mut file_bytes = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Ok(meta) = entry.metadata() else {
+        for entry in entries {
+            let Ok((name, meta)) =
+                entry.and_then(|entry| Ok((entry.file_name(), entry.metadata()?)))
+            else {
+                node.incomplete = true;
                 continue;
             };
             let kind = meta.file_type();
+            // A .git file is a worktree pointer, often only a few dozen bytes.
+            if name.eq_ignore_ascii_case(".git") {
+                node.repository = true;
+            }
+            if kind.is_file()
+                && matches!(
+                    name.to_str(),
+                    Some(
+                        "Cargo.toml"
+                            | "go.mod"
+                            | "go.work"
+                            | "requirements.txt"
+                            | "setup.py"
+                            | "Pipfile"
+                            | "pnpm-workspace.yaml"
+                            | "Package.swift"
+                            | "pyproject.toml"
+                            | "package.json"
+                            | "build.gradle"
+                            | "build.gradle.kts"
+                            | "pubspec.yaml"
+                            | "Podfile"
+                            | "pom.xml"
+                            | "CMakeLists.txt"
+                            | "mix.exs"
+                            | "build.zig"
+                    )
+                )
+            {
+                node.project = true;
+            }
             if kind.is_dir() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        // Junctions and volume mount points can lead outside the selected tree.
+                        node.incomplete = true;
+                        continue;
+                    }
+                }
                 if self.device.is_some() && device(&meta) != self.device {
-                    // Another mounted filesystem; it has its own free space.
+                    // A cleanup must never recurse onto a different volume.
+                    node.incomplete = true;
                     continue;
                 }
                 subdirs.push((name.clone(), meta));
-            } else if self.first_sighting(&meta) {
-                let size = if kind.is_symlink() {
-                    0
-                } else {
-                    allocated(&meta)
+            } else {
+                let size = match self.file_size(path, &name, &meta) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        names.push(name);
+                        continue;
+                    }
+                    Err(_) => {
+                        node.incomplete = true;
+                        continue;
+                    }
                 };
                 let time = modified(&meta);
                 node.files += 1;
@@ -257,6 +368,14 @@ impl Walker<'_> {
             }
             names.push(name);
         }
+        if node.incomplete {
+            node.unreadable += 1;
+            self.progress.unreadable.fetch_add(1, Ordering::Relaxed);
+        }
+        let has = |name: &str| names.iter().any(|entry| entry == name);
+        node.repository |= has("HEAD") && has("refs") && has("objects");
+        node.contains_repository = node.repository;
+        node.project |= node.repository;
         node.size += file_bytes;
         self.progress.files.fetch_add(node.files, Ordering::Relaxed);
         self.progress.bytes.fetch_add(file_bytes, Ordering::Relaxed);
@@ -266,6 +385,33 @@ impl Walker<'_> {
             current.push(path);
         }
 
+        // SwiftPM uses a predictable set of top-level output folders. An
+        // unrelated checkout, review folder or loose source deserves review
+        // even if no Git metadata is present.
+        if node.name.as_ref() == ".build" {
+            node.uncertain = names.iter().any(|name| {
+                let name = name.to_string_lossy();
+                !matches!(
+                    name.as_ref(),
+                    "debug"
+                        | "release"
+                        | "artifacts"
+                        | "checkouts"
+                        | "repositories"
+                        | "plugins"
+                        | "index-build"
+                        | "build.db"
+                        | "build.db-journal"
+                        | "workspace-state.json"
+                        | "debug.yaml"
+                        | "release.yaml"
+                        | ".lock"
+                ) && !name.starts_with("arm64-")
+                    && !name.starts_with("aarch64-")
+                    && !name.starts_with("x86_64-")
+            });
+        }
+        let node_manifest = has("package.json");
         let tagged: Vec<(OsString, Metadata, u8)> = subdirs
             .into_iter()
             .map(|(name, meta)| {
@@ -290,6 +436,11 @@ impl Walker<'_> {
                     in_artifact || tag != 0,
                 );
                 child.tag = tag;
+                // Loose application data with a familiar name is not necessarily build output.
+                if tag != 0 {
+                    child.uncertain |=
+                        child.project || (child.name.as_ref() == "node_modules" && !node_manifest);
+                }
                 child
             })
             .collect();
@@ -299,6 +450,7 @@ impl Walker<'_> {
             node.files += child.files;
             node.newest = node.newest.max(child.newest);
             node.unreadable += child.unreadable;
+            node.contains_repository |= child.contains_repository;
         }
         node.children.extend(children);
         node.children
@@ -324,12 +476,27 @@ pub fn scan(path: &Path, progress: &Progress) -> Node {
     let name: Box<OsStr> = path.file_name().unwrap_or(path.as_os_str()).into();
     let Ok(meta) = fs::symlink_metadata(path) else {
         let mut node = Node::empty_dir(&name);
+        node.incomplete = true;
         node.unreadable = 1;
         progress.unreadable.fetch_add(1, Ordering::Relaxed);
         return node;
     };
     if !meta.is_dir() {
-        return Node::file(name.into(), allocated(&meta), modified(&meta));
+        #[cfg(windows)]
+        let size = match windows_file(path) {
+            Ok((bytes, _)) => bytes,
+            Err(_) => {
+                return Node {
+                    name,
+                    incomplete: true,
+                    unreadable: 1,
+                    ..Node::default()
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let size = allocated(&meta);
+        return Node::file(name.into(), size, modified(&meta));
     }
     let in_artifact = path
         .parent()
@@ -349,6 +516,13 @@ pub fn scan(path: &Path, progress: &Progress) -> Node {
     };
     let mut node = pool().install(|| walker.dir(path, name, &meta, in_artifact != 0));
     node.tag = in_artifact;
+    if node.tag != 0 {
+        node.uncertain |= node.project
+            || (node.name.as_ref() == "node_modules"
+                && !path
+                    .parent()
+                    .is_some_and(|p| p.join("package.json").is_file()));
+    }
     node
 }
 

@@ -59,25 +59,4 @@ impl OrganizationStrategy for SizeStrategy {
 
         Ok(moves)
     }
-
-    fn execute_moves(&self, moves: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
-        for (source, target) in moves {
-            if let Some(parent) = target.parent() {
-                if !parent.exists() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create directory: {}", e))?;
-                }
-            }
-
-            fs::rename(&source, &target).map_err(|e| {
-                format!(
-                    "Failed to move '{}' to '{}': {}",
-                    source.display(),
-                    target.display(),
-                    e
-                )
-            })?;
-        }
-        Ok(())
-    }
 }

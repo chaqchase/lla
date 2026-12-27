@@ -1,12 +1,12 @@
 [package]
 name = "keyword_search"
 description = "Searches file contents for user-specified keywords"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 
 [dependencies]
 colored = "2.0.0"
-lla_plugin_sdk = { path = "../../sdk" }
+lla_plugin_sdk.workspace = true
 lla_plugin_utils = { path = "../../utils" }
 dirs = "5.0.1"
 serde = { version = "1.0.200", features = ["derive"] }
@@ -15,12 +15,11 @@ regex = "1.11.1"
 prost = "0.12"
 bytes = "1.5"
 lazy_static = "1.4"
-parking_lot = "0.12"
 rayon.workspace = true
 dialoguer = "0.11.0"
 console = "0.15.7"
 syntect = "5.1"
-chrono = "0.4"
+jiff.workspace = true
 arboard = "3.3.0"
 itertools = "0.12.0"
 strip-ansi-escapes = "0.2.0"

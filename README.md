@@ -49,6 +49,11 @@ lla init
 See [Installation and first run](docs/getting-started.md) for manual downloads,
 musl limitations, upgrades, and initialization options.
 
+Stable is the default. On 0.9.3, [try a preview in a separate file](docs/getting-started.md#preview-channel)
+with `--version` and `--path`. Starting with 0.9.4 previews, standalone
+installations can switch with `lla upgrade --channel preview` and return with
+`lla upgrade --channel stable`.
+
 Official releases include `lla-netbsd-amd64`; the install script selects it on
 NetBSD amd64. This binary supports native plugins but omits the unsupported
 embedded WASM runtime.
@@ -71,6 +76,19 @@ lla --search "TODO"     # search file contents
 lla --json --pretty     # machine-readable output
 lla scan                # see what is filling the disk and clean it up
 ```
+
+### Review and compare
+
+```bash
+lla --changed -t
+lla --changed --search TODO
+lla --explore .
+lla --watch --ndjson
+lla project
+lla doctor
+```
+
+See the [workflow guide](docs/workflows.md) for Git review, exact comparisons, snapshots, disk baselines, recovery and plugin queries. Existing users can follow [the migration guide](docs/migration-0.9.4.md).
 
 ## Highlights
 

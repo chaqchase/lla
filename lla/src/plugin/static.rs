@@ -5,6 +5,13 @@ use lla_plugin_interface::{proto, ActionInfo};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+#[path = "catalog.rs"]
+pub(crate) mod catalog;
+
+pub(crate) fn diagnose_packages(_dirs: &[PathBuf]) -> Vec<(String, bool, String)> {
+    Vec::new()
+}
+
 pub const DYNAMIC_PLUGINS_AVAILABLE: bool = false;
 pub const DYNAMIC_PLUGINS_UNAVAILABLE: &str =
     "Dynamic plugins are unavailable in this build; install a full-featured lla binary.";
@@ -20,6 +27,30 @@ pub struct PluginManager {
 }
 
 impl PluginManager {
+    pub fn apply_overrides(&mut self, enable: &[String], disable: &[String]) -> Result<()> {
+        if enable.is_empty() && disable.is_empty() {
+            Ok(())
+        } else {
+            Err(unavailable())
+        }
+    }
+
+    pub fn reset_listing_cache(&mut self) {}
+
+    pub fn query(
+        &mut self,
+        _entries: &mut Vec<proto::DecoratedEntry>,
+        args: &crate::commands::args::Args,
+    ) -> Result<bool> {
+        if args.where_filters.is_empty()
+            && matches!(args.sort_by.as_str(), "name" | "date" | "size")
+        {
+            Ok(false)
+        } else {
+            Err(unavailable())
+        }
+    }
+
     pub fn new(_config: Config) -> Self {
         Self {
             enabled_plugins: HashSet::new(),

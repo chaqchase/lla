@@ -1,13 +1,12 @@
 use crate::commands::args::ConfigAction;
 use crate::error::{ConfigErrorKind, LlaError, Result};
-use crate::theme::{load_theme, Theme};
-use chrono::format::{Item, StrftimeItems};
+use crate::theme::{load_theme, report, Theme};
+use crate::utils::dates::date_pattern;
 use colored::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toml::Value as TomlValue;
@@ -135,10 +134,10 @@ pub fn validate_long_date_format(key: &str, value: &str) -> Result<()> {
         )));
     }
 
-    if StrftimeItems::new(value).any(|item| matches!(item, Item::Error)) {
+    if value != DEFAULT_LONG_DATE_FORMAT && date_pattern(value).is_none() {
         return Err(LlaError::Config(ConfigErrorKind::InvalidValue(
             key.to_string(),
-            "must be a valid chrono strftime format".to_string(),
+            "must be a valid strftime format".to_string(),
         )));
     }
 
@@ -284,10 +283,10 @@ where
     D: serde::Deserializer<'de>,
 {
     let path_str = String::deserialize(deserializer)?;
-    if path_str.starts_with('~') {
+    if path_str == "~" || path_str.starts_with("~/") {
         let home = dirs::home_dir()
             .ok_or_else(|| serde::de::Error::custom("Could not determine home directory"))?;
-        Ok(home.join(&path_str[2..]))
+        Ok(home.join(path_str.strip_prefix("~/").unwrap_or("")))
     } else {
         Ok(PathBuf::from(path_str))
     }
@@ -302,10 +301,10 @@ where
     let list = Vec::<String>::deserialize(deserializer)?;
     let mut result = Vec::with_capacity(list.len());
     for s in list {
-        if s.starts_with('~') {
+        if s == "~" || s.starts_with("~/") {
             let home = dirs::home_dir()
                 .ok_or_else(|| serde::de::Error::custom("Could not determine home directory"))?;
-            result.push(home.join(&s[2..]));
+            result.push(home.join(s.strip_prefix("~/").unwrap_or("")));
         } else {
             result.push(PathBuf::from(s));
         }
@@ -408,21 +407,13 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         if path.exists() {
             let contents = fs::read_to_string(path)?;
             let config: Config = toml::from_str(&contents)?;
-            config.ensure_plugins_dir()?;
             config.validate_settings()?;
             Ok(config)
         } else {
-            let config = Config::default();
-            config.ensure_plugins_dir()?;
-            config.save(path)?;
-            Ok(config)
+            Ok(Config::default())
         }
     }
 
@@ -603,7 +594,7 @@ hide_group = {}
 relative_dates = {}
 
 # Date/time format for absolute dates in long format
-# Uses chrono strftime syntax (e.g., "%Y-%m-%d %H:%M" to show the year)
+# Uses strftime syntax (e.g., "%Y-%m-%d %H:%M" to show the year)
 # Default: "%b %d %H:%M"
 date_format = "{}"
 
@@ -735,19 +726,20 @@ remember_index = {}"#,
             }
         }
 
-        if !self.shortcuts.is_empty() {
-            content.push_str("\n\n# Command shortcuts\n");
-            content.push_str("# Define custom shortcuts for frequently used plugin commands\n");
-            content.push_str("[shortcuts]\n");
-            for (name, cmd) in &self.shortcuts {
-                content.push_str(&format!(
-                    r#"{}={{ plugin_name = "{}", action = "{}""#,
-                    name, cmd.plugin_name, cmd.action
-                ));
-                if let Some(desc) = &cmd.description {
-                    content.push_str(&format!(r#", description = "{}""#, desc));
+        if !self.shortcuts.is_empty() || !self.plugin_aliases.is_empty() {
+            content.push_str("\n\n# Command shortcuts and plugin aliases\n");
+            for (key, table) in [
+                ("shortcuts", TomlValue::try_from(&self.shortcuts)),
+                ("plugin_aliases", TomlValue::try_from(&self.plugin_aliases)),
+            ] {
+                if let Ok(TomlValue::Table(values)) = table {
+                    if !values.is_empty() {
+                        content.push_str(&format!("[{key}]\n"));
+                        for (name, value) in values {
+                            content.push_str(&format!("{} = {value}\n", format_string(&name)));
+                        }
+                    }
                 }
-                content.push_str("}\n");
             }
         }
 
@@ -762,7 +754,39 @@ remember_index = {}"#,
         }
 
         self.ensure_plugins_dir()?;
-        fs::write(path, self.generate_config_content())?;
+        let contents = if path.is_file() {
+            // Edit only changed settings. Preserve unknown keys, comments and path spelling.
+            let source = fs::read_to_string(path)?;
+            let previous: Self = toml::from_str(&source)?;
+            let parse = |s: &str| {
+                s.parse::<toml_edit::DocumentMut>()
+                    .map_err(|e| LlaError::Config(ConfigErrorKind::InvalidFormat(e.to_string())))
+            };
+            let mut doc = parse(&source)?;
+            let typed = |cfg: &Self| {
+                toml::to_string(cfg)
+                    .map_err(|e| LlaError::Config(ConfigErrorKind::InvalidFormat(e.to_string())))
+            };
+            let before = parse(&typed(&previous)?)?;
+            let after = parse(&typed(self)?)?;
+            edit_settings(doc.as_table_mut(), before.as_table(), after.as_table());
+            doc.to_string()
+        } else {
+            self.generate_config_content()
+        };
+        let _: Self = toml::from_str(&contents)?;
+        let target = if path.is_symlink() {
+            path.canonicalize()?
+        } else {
+            path.to_owned()
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+        std::io::Write::write_all(&mut temp, contents.as_bytes())?;
+        if let Ok(meta) = target.metadata() {
+            temp.as_file().set_permissions(meta.permissions())?
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(&target).map_err(|err| err.error)?;
         Ok(())
     }
 
@@ -789,7 +813,6 @@ remember_index = {}"#,
         })?;
 
         *self = merged;
-        self.ensure_plugins_dir()?;
         self.validate_settings()?;
         Ok(())
     }
@@ -961,9 +984,9 @@ remember_index = {}"#,
             )));
         }
 
-        if !self.plugins_dir.exists() {
+        if self.plugins_dir.exists() && !self.plugins_dir.is_dir() {
             return Err(LlaError::Config(ConfigErrorKind::InvalidPath(format!(
-                "Plugins directory does not exist: {}",
+                "Plugin path is not a directory: {}",
                 self.plugins_dir.display()
             ))));
         }
@@ -1084,13 +1107,13 @@ remember_index = {}"#,
 
                 let mut resolved = Vec::with_capacity(paths.len());
                 for s in paths {
-                    if s.starts_with('~') {
+                    if s == "~" || s.starts_with("~/") {
                         let home = dirs::home_dir().ok_or_else(|| {
                             LlaError::Config(ConfigErrorKind::InvalidPath(
                                 "Could not determine home directory".to_string(),
                             ))
                         })?;
-                        resolved.push(home.join(&s[2..]));
+                        resolved.push(home.join(s.strip_prefix("~/").unwrap_or("")));
                     } else {
                         resolved.push(PathBuf::from(s));
                     }
@@ -1334,6 +1357,31 @@ impl Default for Config {
     }
 }
 
+fn edit_settings(doc: &mut toml_edit::Table, before: &toml_edit::Table, after: &toml_edit::Table) {
+    for (k, _) in before.iter() {
+        if !after.contains_key(k) {
+            doc.remove(k);
+        }
+    }
+    for (k, v) in after.iter() {
+        if before
+            .get(k)
+            .is_some_and(|old| old.to_string() == v.to_string())
+        {
+            continue;
+        }
+        if let (Some(dst), Some(prev), Some(next)) = (
+            doc.get_mut(k).and_then(toml_edit::Item::as_table_mut),
+            before.get(k).and_then(toml_edit::Item::as_table),
+            v.as_table(),
+        ) {
+            edit_settings(dst, prev, next);
+        } else {
+            doc.insert(k, v.clone());
+        }
+    }
+}
+
 fn merge_toml_values(base: &mut TomlValue, overlay: &TomlValue) {
     if let (Some(base_table), TomlValue::Table(overlay_table)) = (base.as_table_mut(), overlay) {
         for (key, overlay_value) in overlay_table {
@@ -1364,19 +1412,34 @@ pub fn initialize_config() -> Result<()> {
     if !default_theme_path.exists() {
         let default_theme_content = include_str!("default.toml");
         fs::write(&default_theme_path, default_theme_content)?;
-        println!("Created default theme at {:?}", default_theme_path);
+        println!(
+            "{} {}",
+            report::success("Created default theme at"),
+            report::path(default_theme_path.display())
+        );
     }
 
     if config_path.exists() {
-        println!("Config file already exists at {:?}", config_path);
-        println!("Use `lla config` to view or modify the configuration.");
+        println!(
+            "{} {}",
+            report::warning("Config file already exists at"),
+            report::path(config_path.display())
+        );
+        println!(
+            "Use {} to view or modify the configuration.",
+            report::highlight("lla config")
+        );
         return Ok(());
     }
 
     let config = Config::default();
     config.ensure_plugins_dir()?;
     fs::write(&config_path, config.generate_config_content())?;
-    println!("Created default configuration at {:?}", config_path);
+    println!(
+        "{} {}",
+        report::success("Created default configuration at"),
+        report::path(config_path.display())
+    );
     Ok(())
 }
 
@@ -1387,7 +1450,12 @@ pub fn handle_config_command(action: Option<ConfigAction>) -> Result<()> {
         Some(ConfigAction::Set(key, value)) => {
             let mut config = Config::load(&config_path)?;
             config.set_value(&key, &value)?;
-            println!("Updated {} = {}", key, value);
+            println!(
+                "{} {} = {}",
+                report::success("Updated"),
+                report::label(report::plain(&key)),
+                report::text(report::plain(&value))
+            );
             Ok(())
         }
         Some(ConfigAction::ShowEffective) => show_effective_config(),
@@ -1405,16 +1473,44 @@ pub fn view_config() -> Result<()> {
 fn show_effective_config() -> Result<()> {
     let (layers, config_error) = load_config_layers(None)?;
     if let Some(err) = config_error {
-        println!("⚠ Using default config due to load error: {}", err);
+        println!(
+            "{} {}",
+            report::warning("⚠ Using default config due to load error"),
+            err
+        );
     }
     if let Some(profile) = &layers.profile_path {
-        println!("Profile overlay: {}", profile.display());
+        println!(
+            "{} {}",
+            report::heading("Profile overlay:"),
+            report::path(profile.display())
+        );
     } else {
-        println!("Profile overlay: <none>");
+        println!(
+            "{} {}",
+            report::heading("Profile overlay:"),
+            report::muted("<none>")
+        );
     }
     let rendered = toml::to_string_pretty(&layers.effective)
         .map_err(|err| LlaError::Config(ConfigErrorKind::InvalidFormat(err.to_string())))?;
-    println!("{}", rendered);
+    // Preserve the exact TOML text when color is off, including embedded whitespace.
+    if report::enabled() {
+        for line in rendered.lines() {
+            if line.starts_with('[') && line.ends_with(']') {
+                println!("{}", report::heading(line));
+            } else if let Some((key, value)) = line.split_once(" = ") {
+                println!("{} = {}", report::label(key), report::highlight(value));
+            } else {
+                println!("{}", report::text(line));
+            }
+        }
+        if rendered.ends_with('\n') {
+            println!();
+        }
+    } else {
+        println!("{rendered}");
+    }
     Ok(())
 }
 
@@ -1422,14 +1518,19 @@ fn diff_with_defaults() -> Result<()> {
     let (layers, config_error) = load_config_layers(None)?;
     if let Some(err) = config_error {
         println!(
-            "⚠ Global config could not be loaded cleanly ({}). Diffing may be incomplete.",
-            err
+            "{}",
+            report::warning(format!(
+                "⚠ Global config could not be loaded cleanly ({err}). Diffing may be incomplete."
+            ))
         );
     }
 
     let diffs = collect_diff_entries(&layers)?;
     if diffs.is_empty() {
-        println!("Effective configuration matches built-in defaults.");
+        println!(
+            "{}",
+            report::success("Effective configuration matches built-in defaults.")
+        );
         if let Some(profile) = &layers.profile_path {
             println!(
                 "Profile '{}' is present but does not override defaults.",
@@ -1439,164 +1540,160 @@ fn diff_with_defaults() -> Result<()> {
         return Ok(());
     }
 
-    println!("Effective overrides compared to built-in defaults:\n");
+    println!(
+        "{}",
+        report::heading("Effective overrides compared to built-in defaults")
+    );
     for diff in diffs {
-        println!("{}", diff.key);
-        println!("  default : {}", diff.default_value);
-        println!("  current : {}", diff.effective_value);
-        match diff.source {
-            DiffSource::Global => println!("  source  : global config"),
-            DiffSource::Profile(path) => println!("  source  : profile ({})", path.display()),
-        }
-        println!();
+        println!("\n{}", report::label(report::plain(&diff.key)));
+        println!(
+            "{}",
+            report::field_with("Default", diff.default_value, |s| report::muted(s))
+        );
+        println!(
+            "{}",
+            report::field_with("Current", diff.effective_value, |s| report::highlight(s))
+        );
+        let source = match diff.source {
+            DiffSource::Global => "global config".to_owned(),
+            DiffSource::Profile(path) => format!("profile ({})", path.display()),
+        };
+        println!("{}", report::field("Source", source));
     }
     Ok(())
 }
 
 fn print_config_summary(config_path: &Path, config: &Config) {
-    println!(
-        "\n{}",
-        "╔══════════════════════════════════════════════════════════════╗".bright_black()
+    println!("{}", report::heading("Configuration"));
+    report::setting(
+        "Config file",
+        report::path(report::plain(&config_path.to_string_lossy())),
     );
-    println!(
-        "{}",
-        "║                  lla configuration summary                   ║"
-            .cyan()
-            .bold()
-    );
-    println!(
-        "{}",
-        "╚══════════════════════════════════════════════════════════════╝".bright_black()
-    );
-    println!(
-        "{} {}",
-        "Config file:".bright_black(),
-        format!("{}", config_path.display()).cyan()
-    );
-    println!(
-        "{}",
-        "Tip: Use `lla config show-effective` for profile overlays.".bright_black()
-    );
-
     print_section("Look & feel");
-    print_row("Theme", config.theme.as_str().cyan());
-    print_row(
+    report::setting("Theme", report::highlight(report::plain(&config.theme)));
+    report::setting(
         "Default view",
-        describe_format(&config.default_format).green(),
+        report::text(describe_format(&config.default_format)),
     );
-    print_row("Permissions", config.permission_format.as_str().green());
-    print_row(
+    report::setting("Permissions", report::text(&config.permission_format));
+    report::setting(
         "Icons",
-        format_toggle(config.show_icons, "enabled", "disabled"),
+        report::toggle(config.show_icons, "enabled", "disabled"),
     );
-    print_row(
+    report::setting(
         "Include dirs",
-        format_toggle(config.include_dirs, "include", "files only"),
+        report::toggle(config.include_dirs, "include", "files only"),
     );
-    print_row(
-        "Depth limit",
-        format_optional_limit(config.default_depth, "levels"),
-    );
+    report::setting("Depth limit", report::limit(config.default_depth, "levels"));
 
     print_section("Sorting & filters");
-    print_row("Sort order", describe_sort(&config.default_sort).cyan());
-    print_row(
+    report::setting(
+        "Sort order",
+        report::highlight(describe_sort(&config.default_sort)),
+    );
+    report::setting(
         "Dirs first",
-        format_toggle(config.sort.dirs_first, "yes", "no"),
+        report::toggle(config.sort.dirs_first, "yes", "no"),
     );
-    print_row(
+    report::setting(
         "Sort casing",
-        format_toggle(config.sort.case_sensitive, "case sensitive", "ignore case"),
+        report::toggle(config.sort.case_sensitive, "case sensitive", "ignore case"),
     );
-    print_row(
+    report::setting(
         "Natural sort",
-        format_toggle(config.sort.natural, "natural", "lexical"),
+        report::toggle(config.sort.natural, "natural", "lexical"),
     );
-    print_row(
+    report::setting(
         "Filter casing",
-        format_toggle(
+        report::toggle(
             config.filter.case_sensitive,
             "case sensitive",
             "ignore case",
         ),
     );
-    print_row(
+    report::setting(
         "Hide dotfiles",
-        format_toggle(config.filter.no_dotfiles, "hidden", "show"),
+        report::toggle(config.filter.no_dotfiles, "hidden", "show"),
     );
-    print_row(
+    report::setting(
         "Gitignore filter",
-        format_toggle(
+        report::toggle(
             config.filter.respect_gitignore,
             "respect .gitignore",
             "show all files",
         ),
     );
-    print_row(
+    report::setting(
         "Filter presets",
         format_count(config.filter.presets.len(), "preset"),
     );
 
     print_section("Formatter defaults");
-    print_row(
+    report::setting(
         "Long columns",
         format_column_preview(&config.formatters.long.columns),
     );
-    print_row(
+    report::setting(
         "Long relative",
-        format_toggle(
+        report::toggle(
             config.formatters.long.relative_dates,
             "relative",
             "absolute",
         ),
     );
-    print_row("Long date format", &config.formatters.long.date_format);
-    print_row(
+    report::setting(
+        "Long date format",
+        report::text(report::plain(&config.formatters.long.date_format)),
+    );
+    report::setting(
         "Hide group",
-        format_toggle(config.formatters.long.hide_group, "hidden", "visible"),
+        report::toggle(config.formatters.long.hide_group, "hidden", "visible"),
     );
-    print_row(
+    report::setting(
         "Tree max lines",
-        format_optional_limit(config.formatters.tree.max_lines, "lines"),
+        report::limit(config.formatters.tree.max_lines, "lines"),
     );
-    print_row(
+    report::setting(
         "Grid width cap",
         format_plain_number(config.formatters.grid.max_width, "cols"),
     );
-    print_row(
+    report::setting(
         "Grid ignores width",
-        format_toggle(config.formatters.grid.ignore_width, "ignore", "respect"),
+        report::toggle(config.formatters.grid.ignore_width, "ignore", "respect"),
     );
 
     print_section("Plugins & automation");
-    print_row(
+    report::setting(
         "Plugin dir",
-        format!("{}", config.plugins_dir.display()).yellow(),
+        report::path(report::plain(&config.plugins_dir.to_string_lossy())),
     );
-    print_row("Plugins", format_plugin_list(&config.enabled_plugins));
-    print_row(
+    report::setting("Plugins", format_plugin_list(&config.enabled_plugins));
+    report::setting(
         "Shortcuts",
         format_count(config.shortcuts.len(), "shortcut"),
     );
-    print_row(
+    report::setting(
         "Aliases",
         format_count(config.plugin_aliases.len(), "alias"),
     );
 
     print_section("Safety & limits");
-    print_row(
+    report::setting(
         "Recursive guard",
-        format_optional_limit(config.listers.recursive.max_entries, "entries"),
+        report::limit(config.listers.recursive.max_entries, "entries"),
     );
-    print_row(
+    report::setting(
         "Exclude paths",
         format_count(config.exclude_paths.len(), "path"),
     );
 
     println!(
         "\n{}",
-        "Need the raw data? Try `lla config show-effective` or `lla config diff --default`."
-            .bright_black()
+        report::muted("Show all settings with `lla config show-effective`.")
+    );
+    println!(
+        "{}",
+        report::muted("Compare defaults with `lla config diff --default`.")
     );
 }
 
@@ -1623,62 +1720,41 @@ fn describe_sort(sort: &str) -> &str {
 }
 
 fn print_section(title: &str) {
-    println!("\n{}", title.bold());
-    println!("{}", "─".repeat(title.len()).bright_black());
-}
-
-fn print_row(label: &str, value: impl Display) {
-    let key = format!("{:<16}", label);
-    println!("  {} {}", key.bold(), value);
-}
-
-fn format_toggle(value: bool, on_label: &str, off_label: &str) -> ColoredString {
-    if value {
-        on_label.green().bold()
-    } else {
-        off_label.bright_black()
-    }
-}
-
-fn format_optional_limit(value: Option<usize>, noun: &str) -> ColoredString {
-    match value {
-        Some(v) => format!("{} {}", v, noun).bold(),
-        None => "no limit".bright_black(),
-    }
+    println!("\n{}", report::heading(title));
 }
 
 fn format_plain_number(value: usize, noun: &str) -> ColoredString {
-    format!("{} {}", value, noun).bold()
+    report::highlight(format!("{value} {noun}"))
 }
 
 fn format_plugin_list(plugins: &[String]) -> ColoredString {
     if plugins.is_empty() {
-        "(none enabled)".bright_black()
+        report::muted("(none enabled)")
     } else {
         let preview = format_preview_list(plugins, 5);
-        preview.as_str().magenta()
+        report::highlight(report::plain(&preview))
     }
 }
 
 fn format_column_preview(columns: &[String]) -> ColoredString {
     if columns.is_empty() {
-        "(none configured)".bright_black()
+        report::muted("(none configured)")
     } else {
         let preview = format_preview_list(columns, 6);
-        preview.as_str().purple()
+        report::highlight(report::plain(&preview))
     }
 }
 
 fn format_count(count: usize, noun: &str) -> ColoredString {
     if count == 0 {
-        "none".bright_black()
+        report::muted("none")
     } else {
         let plural = if count == 1 {
             noun.to_string()
         } else {
             format!("{}s", noun)
         };
-        format!("{} {}", count, plural).bold()
+        report::highlight(format!("{count} {plural}"))
     }
 }
 
@@ -1858,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_existing_config_creates_missing_plugins_dir() {
+    fn loading_config_is_read_only_and_explicit_save_preserves_custom_settings() {
         let config_dir = tempfile::tempdir().unwrap();
         let plugins_dir = config_dir.path().join("missing-plugins");
         let config_path = config_dir.path().join("config.toml");
@@ -1871,7 +1947,24 @@ mod tests {
         let loaded = Config::load(&config_path).unwrap();
 
         assert_eq!(loaded.plugins_dir, plugins_dir);
-        assert!(loaded.plugins_dir.is_dir());
+        assert!(!loaded.plugins_dir.exists());
+        fs::write(
+            &config_path,
+            format!(
+                "{}\n# Keep me\n[plugin_aliases]\nabc = 'abc_plugin'\n[custom]\nanswer = 42\n",
+                config.generate_config_content()
+            ),
+        )
+        .unwrap();
+        let mut config = Config::load(&config_path).unwrap();
+        config.show_icons = !config.show_icons;
+        config.save(&config_path).unwrap();
+        let text = fs::read_to_string(&config_path).unwrap();
+        assert!(text.contains("# Keep me") && text.contains("answer = 42"));
+        assert_eq!(
+            Config::load(&config_path).unwrap().plugin_aliases["abc"],
+            "abc_plugin"
+        );
     }
 
     #[test]

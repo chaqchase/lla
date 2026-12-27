@@ -49,7 +49,7 @@ struct Palette {
 
 impl Palette {
     fn detect() -> Self {
-        let mono = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let mono = !crate::theme::report::enabled();
         let colorterm = std::env::var("COLORTERM").unwrap_or_default();
         let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
         let truecolor = colorterm.contains("truecolor")
@@ -235,6 +235,11 @@ struct App {
     filter: bool,
     sort: Sort,
     modal: Option<Modal>,
+    confirm_y: usize,
+    confirm_x: usize,
+    too_small: bool,
+    quarantine: bool,
+    history: Option<PathBuf>,
     toast: Option<Toast>,
     tick: u64,
     done_tick: u64,
@@ -273,7 +278,13 @@ impl Drop for Guard {
     }
 }
 
-pub fn run(rules: Rules, targets: Vec<PathBuf>, custom: bool, duplicates: bool) -> Result<()> {
+pub fn run(
+    rules: Rules,
+    targets: Vec<PathBuf>,
+    custom: bool,
+    duplicates: bool,
+    quarantine: bool,
+) -> Result<()> {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -285,6 +296,7 @@ pub fn run(rules: Rules, targets: Vec<PathBuf>, custom: bool, duplicates: bool) 
     let job = Job::start(targets.clone(), custom, duplicates.then(|| rules.clone()));
     let mut app = App::new(rules, targets, custom, Some(job), Palette::detect());
     app.duplicates = duplicates;
+    app.quarantine = quarantine;
     let result = app.event_loop(&mut terminal);
     if let Some(job) = &app.job {
         job.cancel();
@@ -325,6 +337,11 @@ impl App {
             filter: false,
             sort: Sort::Size,
             modal: None,
+            confirm_y: 0,
+            confirm_x: 0,
+            too_small: false,
+            quarantine: false,
+            history: super::history::root().ok(),
             toast: None,
             tick: 0,
             done_tick: 0,
@@ -373,8 +390,7 @@ impl App {
         }
         if let Some(mut found) = self.dupe_job.as_ref().and_then(DupeJob::try_finish) {
             self.dupe_job = None;
-            // Things may have been cleaned while the search ran.
-            found.prune_missing();
+            found.check_presence();
             self.dupes = Some(found);
             if self.in_dupes() {
                 self.refresh_rows();
@@ -449,7 +465,6 @@ impl App {
             return Vec::new();
         };
         let home = self.rules.home.as_deref();
-        let now = report.now;
         let items = &report.group(category).items;
         // Only show where things live when they do not all live in the same place.
         let first_parent = items.first().and_then(|item| item.path.parent());
@@ -458,7 +473,7 @@ impl App {
             .all(|item| item.loose || item.path.parent() == first_parent);
         let mut rows: Vec<Row> = items
             .iter()
-            .filter(|item| !self.filter || item.cleanable(now))
+            .filter(|item| !self.filter || item.cleanable())
             .map(|item| {
                 let (name, location) = if item.loose {
                     (
@@ -468,8 +483,8 @@ impl App {
                 } else {
                     let name = item.label.clone().unwrap_or_else(|| {
                         item.path.file_name().map_or_else(
-                            || item.path.display().to_string(),
-                            |n| n.to_string_lossy().into_owned(),
+                            || format::visible(&item.path),
+                            |n| format::visible(Path::new(n)),
                         )
                     });
                     let parent = if one_place {
@@ -522,15 +537,12 @@ impl App {
                     (Some(artifact), None) => (artifact.safety, artifact.reason),
                     (None, None) => (browse.safety, browse.reason),
                 };
-                let name = child.name.to_string_lossy();
+                let (safety, reason, protected) = self.rules.classify(&path, child, safety, reason);
+                let name = format::visible(Path::new(&child.name));
                 Row {
-                    name: if child.dir {
-                        format!("{name}/")
-                    } else {
-                        name.into_owned()
-                    },
+                    name: if child.dir { format!("{name}/") } else { name },
                     location: String::new(),
-                    protected: self.rules.is_protected(&path),
+                    protected,
                     path: Some(path),
                     size: child.size,
                     files: child.files,
@@ -561,6 +573,9 @@ impl App {
                 kind: Kind::Item,
             });
         }
+        if self.filter {
+            rows.retain(|row| row.markable() && row.safety == Safety::Safe);
+        }
         self.sort_rows(&mut rows);
         rows
     }
@@ -583,10 +598,9 @@ impl App {
             let key = group.paths[0].clone();
             let open = self.expanded.contains(&key);
             rows.push(Row {
-                name: key.file_name().map_or_else(
-                    || key.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                ),
+                name: key
+                    .file_name()
+                    .map_or_else(|| format::visible(&key), |n| format::visible(Path::new(n))),
                 location: format!(
                     "{} copies of {}",
                     group.paths.len(),
@@ -684,6 +698,9 @@ impl App {
             self.quit = true;
             return;
         }
+        if self.too_small && !matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+            return;
+        }
         if let Some(modal) = self.modal.take() {
             match (modal, key.code) {
                 (Modal::Confirm { method, targets }, KeyCode::Char('y') | KeyCode::Enter) => {
@@ -694,6 +711,33 @@ impl App {
                 (modal @ Modal::Confirm { .. }, code)
                     if !matches!(code, KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q')) =>
                 {
+                    let Modal::Confirm { targets, .. } = &modal else {
+                        unreachable!()
+                    };
+                    let last = targets.len().saturating_sub(1);
+                    match code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.confirm_y = self.confirm_y.saturating_sub(1)
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            self.confirm_y = (self.confirm_y + 1).min(last)
+                        }
+                        KeyCode::PageDown => self.confirm_y = (self.confirm_y + 8).min(last),
+                        KeyCode::PageUp => self.confirm_y = self.confirm_y.saturating_sub(8),
+                        KeyCode::Home => self.confirm_y = 0,
+                        KeyCode::End => self.confirm_y = last,
+                        KeyCode::Left => self.confirm_x = self.confirm_x.saturating_sub(8),
+                        KeyCode::Right => {
+                            self.confirm_x = (self.confirm_x + 8).min(
+                                targets
+                                    .iter()
+                                    .map(|t| format::visible(&t.path).chars().count())
+                                    .max()
+                                    .unwrap_or_default(),
+                            )
+                        }
+                        _ => {}
+                    }
                     self.modal = Some(modal)
                 }
                 _ => {}
@@ -742,7 +786,12 @@ impl App {
                 self.marks.clear();
                 self.toast("Cleared all marks", Notice::Info);
             }
-            KeyCode::Char('d') | KeyCode::Delete => self.ask_clean(Method::Trash),
+            KeyCode::Char('d') | KeyCode::Delete => self.ask_clean(if self.quarantine {
+                Method::Quarantine
+            } else {
+                Method::Trash
+            }),
+            KeyCode::Char('Q') => self.ask_clean(Method::Quarantine),
             KeyCode::Char('D') => self.ask_clean(Method::Delete),
             KeyCode::Char('f') => {
                 self.filter = !self.filter;
@@ -934,21 +983,10 @@ impl App {
             self.mark_extra_copies();
             return;
         }
-        let now = now();
-        let in_category = self.browse.is_empty();
         let wanted: Vec<Row> = self
             .rows
             .iter()
-            .filter(|row| row.markable())
-            .filter(|row| {
-                let stale = row.newest > 0 && now - row.newest > model::STALE_AFTER;
-                !in_category
-                    || match row.safety {
-                        Safety::Safe => true,
-                        Safety::Review => stale,
-                        Safety::Keep => false,
-                    }
-            })
+            .filter(|row| row.markable() && row.safety == Safety::Safe)
             .cloned()
             .collect();
         if wanted.is_empty() {
@@ -977,7 +1015,7 @@ impl App {
         if all_marked {
             self.toast("Unmarked them", Notice::Info);
         } else {
-            let label = if in_category { "cleanable" } else { "" };
+            let label = "cleanable";
             let size: u64 = wanted.iter().map(|row| row.size).sum();
             self.toast(
                 format!(
@@ -1064,6 +1102,13 @@ impl App {
     }
 
     fn ask_clean(&mut self, method: Method) {
+        if self.dupe_job.is_some() || self.dupes.as_ref().is_some_and(|d| d.incomplete) {
+            self.toast(
+                "Duplicate verification incomplete, wait or rescan before cleaning",
+                Notice::Warn,
+            );
+            return;
+        }
         let mut targets = self.marked_targets();
         if targets.is_empty() {
             let Some(row) = self.current_row().cloned() else {
@@ -1100,12 +1145,41 @@ impl App {
                 return;
             }
         }
+        if method == Method::Quarantine && targets.iter().any(|t| t.permanent) {
+            self.toast(
+                "Remove items already in Trash from this selection before quarantining",
+                Notice::Warn,
+            );
+            return;
+        }
+        self.confirm_y = 0;
+        self.confirm_x = 0;
+        // Category rows exclude separately classified nested artifacts.
+        // Removing the parent includes them, so confirm its full measured total.
+        if let Some(scan) = &self.scan {
+            for target in &mut targets {
+                if let Some(node) = scan.locate(&target.path) {
+                    target.size = node.size;
+                }
+            }
+        }
         targets.sort_by_key(|target| std::cmp::Reverse(target.size));
         self.modal = Some(Modal::Confirm { method, targets });
     }
 
     fn clean(&mut self, method: Method, targets: Vec<Target>) {
-        let outcome = clean::clean(&targets, method);
+        let (Some(scan), Some(state)) = (&self.scan, &self.history) else {
+            self.toast("Cleanup history unavailable", Notice::Warn);
+            return;
+        };
+        let outcome = clean::clean_checked(
+            &targets,
+            method,
+            &self.rules,
+            scan,
+            self.dupes.as_ref(),
+            state,
+        );
         let trash_folder = self.rules.home.as_deref().and_then(clean::trash_folder);
         if let Some(scan) = &mut self.scan {
             for path in &outcome.trashed {
@@ -1115,7 +1189,11 @@ impl App {
                     }
                 }
             }
-            for path in &outcome.deleted {
+            for path in outcome
+                .deleted
+                .iter()
+                .chain(outcome.quarantined.iter().map(|(path, _)| path))
+            {
                 scan.remove(path);
             }
             if let Some(volume) = self.targets.first().and_then(|path| disk::volume(path)) {
@@ -1123,24 +1201,32 @@ impl App {
                 self.volume = Some(volume);
             }
         }
-        for path in outcome.trashed.iter().chain(&outcome.deleted) {
-            self.marks.remove(path);
+        for path in outcome
+            .trashed
+            .iter()
+            .chain(&outcome.deleted)
+            .chain(outcome.quarantined.iter().map(|(path, _)| path))
+        {
+            self.marks.retain(|p, _| !p.starts_with(path));
         }
         if let Some(dupes) = &mut self.dupes {
             let gone: Vec<PathBuf> = outcome
                 .trashed
                 .iter()
                 .chain(&outcome.deleted)
+                .chain(outcome.quarantined.iter().map(|(path, _)| path))
                 .cloned()
                 .collect();
             dupes.forget(&gone);
         }
         self.rebuild();
 
-        let count = outcome.trashed.len() + outcome.deleted.len();
+        let count = outcome.trashed.len() + outcome.deleted.len() + outcome.quarantined.len();
         let size = format::size(outcome.bytes);
         let mut text = if count == 0 {
             String::new()
+        } else if !outcome.quarantined.is_empty() {
+            format!("Quarantined {count} ({size}). Restore via lla scan --history.")
         } else if !outcome.trashed.is_empty() && outcome.deleted.is_empty() {
             let place = if cfg!(target_os = "macos") {
                 "the Trash"
@@ -1152,7 +1238,11 @@ impl App {
                 plural(count, "item")
             )
         } else {
-            format!("Removed {}, freed {size}.", plural(count, "item"))
+            format!(
+                "{} deleted permanently, {} moved to Trash ({size} total).",
+                outcome.deleted.len(),
+                outcome.trashed.len()
+            )
         };
         let tone = if outcome.failed.is_empty() {
             Notice::Good
@@ -1222,7 +1312,8 @@ impl App {
             width: area.width.saturating_sub(4),
             height: area.height.saturating_sub(1),
         };
-        if inner.width < 40 || inner.height < 12 {
+        self.too_small = inner.width < 40 || inner.height < 12;
+        if self.too_small {
             frame.render_widget(
                 Paragraph::new("Make the window a little bigger").style(self.pal.dim()),
                 inner,
@@ -1342,6 +1433,13 @@ impl App {
                         ),
                         Span::styled(format!(" · {}", unreadable_hint()), pal.dim()),
                     ]
+                } else if !self.duplicates {
+                    vec![Span::styled("duplicate check off", pal.fg(ui().warning))]
+                } else if self.dupes.as_ref().is_some_and(|d| d.incomplete) {
+                    vec![Span::styled(
+                        "duplicate check incomplete",
+                        pal.fg(ui().warning),
+                    )]
                 } else {
                     Vec::new()
                 }
@@ -1819,7 +1917,7 @@ impl App {
                 } else {
                     vec![
                         Span::styled("f ", bold),
-                        Span::styled("only cleanable & unused", pal.dim()),
+                        Span::styled("only safe items", pal.dim()),
                     ]
                 };
                 if summary
@@ -1931,7 +2029,7 @@ impl App {
 
         if self.rows.is_empty() {
             let message = if self.filter {
-                "Nothing here is safe to clean or unused. Press f to show everything."
+                "Nothing here is safe to clean. Press f to show everything."
             } else {
                 "Empty."
             };
@@ -2253,7 +2351,11 @@ impl App {
                 key("␣ "),
                 label("mark   "),
                 Span::styled("d ", pal.fg(ui().danger).add_modifier(Modifier::BOLD)),
-                label("move to trash"),
+                label(if self.quarantine {
+                    "quarantine"
+                } else {
+                    "move to trash"
+                }),
             ]);
         }
         Line::from(spans)
@@ -2265,10 +2367,14 @@ impl App {
         let mut spans = vec![Span::styled("     └ ", pal.fg(ui().faint))];
         if row.protected && !row.loose {
             spans.push(Span::styled("protected", pal.fg(ui().danger)));
-            spans.push(Span::styled(
-                " · lla will not remove this folder",
-                pal.dim(),
-            ));
+            spans.push(Span::styled(format!(" · {}", row.reason), pal.dim()));
+            if let Some(hint) = self
+                .scan
+                .as_ref()
+                .and_then(|scan| scan.rebuild_hint(row.path.as_deref()?))
+            {
+                spans.push(Span::styled(format!(" · {hint}"), pal.dim()));
+            }
             return Line::from(spans);
         }
         spans.push(Span::styled(
@@ -2279,6 +2385,16 @@ impl App {
         if row.newest > 0 {
             spans.push(Span::styled(
                 format!(" · changed {}", format::long_age(now, row.newest)),
+                pal.dim(),
+            ));
+        }
+        if let Some(why) = self
+            .scan
+            .as_ref()
+            .and_then(|scan| scan.inactivity(row.path.as_deref()?, now))
+        {
+            spans.push(Span::styled(
+                format!(" · possibly inactive · {why}"),
                 pal.dim(),
             ));
         }
@@ -2297,7 +2413,7 @@ impl App {
                         spans.push(Span::styled(" · mostly in ", pal.dim()));
                         let suffix = if node_is_dir(node, &rel) { "/" } else { "" };
                         spans.push(Span::styled(
-                            format::fit_start(&format!("{}{suffix}", rel.display()), room),
+                            format::fit_start(&format!("{}{suffix}", format::visible(&rel)), room),
                             bold,
                         ));
                         spans.push(Span::styled(
@@ -2345,7 +2461,11 @@ impl App {
                     "d ",
                     pal.fg(ui().danger).add_modifier(Modifier::BOLD),
                 ));
-                spans.push(label("move to trash"));
+                spans.push(label(if self.quarantine {
+                    "quarantine"
+                } else {
+                    "move to trash"
+                }));
             }
         }
         Line::from(spans)
@@ -2407,6 +2527,11 @@ impl App {
         let mut left = Vec::new();
         for (key, label) in hints {
             left.push(Span::styled(*key, bold));
+            let label = if self.quarantine && *key == "d" {
+                "quarantine"
+            } else {
+                label
+            };
             left.push(Span::styled(format!(" {label}   "), pal.dim()));
         }
         let mut right = Vec::new();
@@ -2440,7 +2565,6 @@ impl App {
 
     fn draw_confirm(&self, frame: &mut Frame, area: Rect, method: Method, targets: &[Target]) {
         let pal = self.pal;
-        let home = self.rules.home.as_deref();
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let permanent = method == Method::Delete || targets.iter().all(|target| target.permanent);
         let some_permanent = targets.iter().any(|target| target.permanent);
@@ -2456,7 +2580,9 @@ impl App {
             width,
             height,
         };
-        let title = if permanent {
+        let title = if method == Method::Quarantine {
+            format!(" Quarantine {}? ", plural(targets.len(), "item"))
+        } else if permanent {
             format!(" Delete {} for good? ", plural(targets.len(), "item"))
         } else {
             let place = if cfg!(target_os = "macos") {
@@ -2474,19 +2600,37 @@ impl App {
             .title(Span::styled(title, bold));
         let inner_width = width.saturating_sub(4) as usize;
         let mut lines = vec![Line::from("")];
-        for target in targets.iter().take(shown) {
-            let path = format::tilde(&target.path, home);
+        let offset = self.confirm_y.min(targets.len().saturating_sub(shown));
+        for target in targets.iter().skip(offset).take(shown) {
+            let (label, tone) = if method == Method::Delete || target.permanent {
+                ("DELETE", ui().danger)
+            } else if method == Method::Quarantine {
+                ("HOLD", ui().accent)
+            } else {
+                ("TRASH", ui().accent)
+            };
+            let path = format::visible(&target.path);
+            let view = path
+                .chars()
+                .skip(self.confirm_x.min(path.chars().count().saturating_sub(1)))
+                .collect::<String>();
             lines.push(Line::from(vec![
-                Span::styled(format!(" {:>9}  ", format::size(target.size)), bold),
-                Span::raw(format::fit_start(&path, inner_width.saturating_sub(12))),
+                Span::styled(format!("{label:6} "), pal.fg(tone)),
+                Span::styled(format!("{:>9}  ", format::size(target.size)), bold),
+                Span::raw(format::fit(&view, inner_width.saturating_sub(18))),
             ]));
         }
-        if targets.len() > shown {
-            lines.push(Line::from(Span::styled(
-                format!("            and {} more", targets.len() - shown),
-                pal.dim(),
-            )));
-        }
+        let hint = if targets.len() > shown {
+            format!(
+                " ↑↓ {}–{} and {} more · ←→ path",
+                offset + 1,
+                offset + shown,
+                targets.len() - shown
+            )
+        } else {
+            " ←→ scroll paths".to_string()
+        };
+        lines.push(Line::from(Span::styled(hint, pal.dim())));
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
@@ -2495,7 +2639,9 @@ impl App {
             ),
             Span::styled("in total", pal.dim()),
         ]));
-        let note = if permanent {
+        let note = if method == Method::Quarantine {
+            Span::styled(" Restore with lla scan --restore ID", pal.dim())
+        } else if permanent {
             Span::styled(" This cannot be undone.", pal.fg(ui().danger))
         } else if some_permanent {
             Span::styled(
@@ -2521,7 +2667,9 @@ impl App {
         lines.push(Line::from(vec![
             Span::styled(" y ", pal.fg(border).add_modifier(Modifier::BOLD)),
             Span::styled(
-                if permanent {
+                if method == Method::Quarantine {
+                    "quarantine    "
+                } else if permanent {
                     "delete    "
                 } else {
                     "move to trash    "
@@ -2547,11 +2695,19 @@ impl App {
             ("a", "mark everything cleanable here"),
             ("", "in Duplicates, every copy but one"),
             ("u", "clear marks"),
-            ("d", "move marked items to the trash"),
+            (
+                "d",
+                if self.quarantine {
+                    "managed quarantine"
+                } else {
+                    "move marked items to the trash"
+                },
+            ),
+            ("Q", "quarantine (lla scan --history)"),
             ("D", "delete marked items for good"),
             ("g", "jump to the biggest part of a folder"),
             ("o", "reveal in the file manager"),
-            ("f", "show only cleanable and unused items"),
+            ("f", "show only safe items"),
             ("s", "sort by size, age or name"),
             ("r", "scan again"),
             ("q", "quit"),
@@ -2662,8 +2818,50 @@ mod tests {
                 mono: false,
             },
         );
+        app.history = Some(root.path().join("history"));
         app.finish(scan);
         (root, app)
+    }
+
+    #[test]
+    fn nine_confirmation_items_scroll_and_nested_bulk_excludes_reviews() {
+        let (_root, mut app) = fixture_app();
+        app.modal = Some(Modal::Confirm {
+            method: Method::Trash,
+            targets: (0..9)
+                .map(|idx| Target {
+                    path: PathBuf::from(format!(
+                        "item-{idx}/a-very-long-directory-name/here-{idx}"
+                    )),
+                    size: 100,
+                    permanent: idx == 8,
+                })
+                .collect(),
+        });
+        for i in 0..9 {
+            let text = screen(&mut app, 44, 13);
+            assert!(text.contains(&format!("item-{i}")), "{text}");
+            press(&mut app, KeyCode::Down);
+        }
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right);
+        }
+        let text = screen(&mut app, 44, 13);
+        assert!(text.contains("DELETE") && text.contains("here-8"), "{text}");
+        press(&mut app, KeyCode::Esc);
+        let path = app.targets[0].clone();
+        app.browse.push(Browse {
+            base: path.clone(),
+            path,
+            safety: Safety::Review,
+            reason: "inspect",
+            permanent: false,
+            sel: 0,
+            offset: 0,
+        });
+        app.refresh_rows();
+        app.mark_all();
+        assert!(app.marks.is_empty());
     }
 
     #[test]
@@ -2848,6 +3046,7 @@ mod tests {
                 mono: false,
             },
         );
+        app.history = Some(root.path().join("history"));
         app.duplicates = true;
         app.dupe_job = Some(dupes);
         app.finish(scan);
@@ -2919,7 +3118,9 @@ mod tests {
 
         // 'a' marks all but the first copy.
         app.dupes = Some(Duplicates {
+            incomplete: false,
             groups: vec![super::super::dupes::Group {
+                digest: [0; 32],
                 size: 10,
                 paths: vec![path.join("a"), path.join("b"), path.join("c")],
             }],

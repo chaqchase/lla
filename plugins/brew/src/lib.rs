@@ -4,6 +4,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use indicatif::{ProgressBar, ProgressStyle};
 use lla_plugin_sdk::{interface::proto, response, ActionArguments, Plugin};
+use lla_plugin_utils::http::LazyClient;
 use lla_plugin_utils::{
     config::PluginConfig,
     typed_action_arguments_as_strings,
@@ -148,8 +149,8 @@ struct CatalogCache {
 
 pub struct BrewPlugin {
     base: BasePlugin<BrewConfig>,
-    http: Client,
-    brew_prefix: PathBuf,
+    http: LazyClient<Client>,
+    brew_prefix: std::sync::LazyLock<PathBuf>,
     catalog_formulae: Option<Vec<Formula>>,
     catalog_casks: Option<Vec<Cask>>,
     catalog_fetched_at: Option<Instant>,
@@ -159,12 +160,14 @@ pub struct BrewPlugin {
 impl BrewPlugin {
     pub fn new() -> Self {
         let plugin_name = env!("CARGO_PKG_NAME");
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = LazyClient::new(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|error| format!("Cannot initialize HTTP client: {error}"))
+        });
 
-        let brew_prefix = Self::detect_brew_prefix();
+        let brew_prefix = std::sync::LazyLock::new(Self::detect_brew_prefix as fn() -> PathBuf);
 
         let plugin = Self {
             base: BasePlugin::with_name(plugin_name),
@@ -290,6 +293,7 @@ impl BrewPlugin {
         let (formulae, casks) = std::thread::scope(|scope| {
             let formulae = scope.spawn(|| -> Result<Vec<Formula>, String> {
                 self.http
+                    .get()?
                     .get(FORMULA_API_URL)
                     .send()
                     .map_err(|e| format!("Failed to fetch formula catalog: {}", e))?
@@ -298,6 +302,7 @@ impl BrewPlugin {
             });
             let casks = scope.spawn(|| -> Result<Vec<Cask>, String> {
                 self.http
+                    .get()?
                     .get(CASK_API_URL)
                     .send()
                     .map_err(|e| format!("Failed to fetch cask catalog: {}", e))?

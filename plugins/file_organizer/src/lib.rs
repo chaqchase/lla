@@ -97,18 +97,18 @@ impl FileOrganizerPlugin {
         let strategy_name = args.get(1).map(|s| s.as_str());
         let strategy = plugin.get_strategy(strategy_name);
 
-        let moves = strategy.organize(&dir, false)?;
+        let moves = strategy.organize(&dir, true)?;
         if moves.is_empty() {
             println!("{} No files to organize", "Info:".bright_blue());
             return Ok(());
         }
 
-        strategy.execute_moves(moves)?;
-        println!(
-            "{} Successfully organized files in {}",
-            "Success:".bright_green(),
-            dir.display().to_string().bright_yellow()
-        );
+        let count = lla_plugin_utils::transfer::interactive(
+            moves,
+            lla_plugin_utils::transfer::Mode::Move,
+            |_, _| Ok(()),
+        )?;
+        println!("Organized {count} items");
         Ok(())
     }
 

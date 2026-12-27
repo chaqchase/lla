@@ -1,8 +1,8 @@
 use crate::commands::args::{DiffCommand, DiffTarget};
 use crate::error::{LlaError, Result};
-use crate::theme;
-use crate::utils::color::colorize_size;
-use colored::Colorize;
+use crate::scan::format::size as human_size;
+use crate::theme::report;
+use colored::ColoredString;
 use ignore::WalkBuilder;
 use similar::TextDiff;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,11 @@ use std::str;
 use unicode_width::UnicodeWidthStr;
 
 pub fn run(diff: DiffCommand) -> Result<()> {
-    let DiffCommand { left, target } = diff;
+    let DiffCommand {
+        left,
+        target,
+        exact,
+    } = diff;
     let left_entry = resolve_path(&left)?;
 
     match target {
@@ -21,7 +25,7 @@ pub fn run(diff: DiffCommand) -> Result<()> {
             let right_entry = resolve_path(&right)?;
             match (left_entry.kind, right_entry.kind) {
                 (PathKind::Directory, PathKind::Directory) => {
-                    diff_directories(&left_entry.path, &right_entry.path)
+                    diff_directories(&left_entry.path, &right_entry.path, exact)
                 }
                 (PathKind::File, PathKind::File) => diff_files(&left_entry.path, &right_entry.path),
                 (PathKind::Directory, PathKind::File) => Err(LlaError::Other(format!(
@@ -87,30 +91,96 @@ fn resolve_path(path: &str) -> Result<ResolvedPath> {
     })
 }
 
-fn diff_directories(left: &Path, right: &Path) -> Result<()> {
+fn equal_files(a: &Path, b: &Path) -> Result<bool> {
+    use std::io::Read;
+    let ma = a.symlink_metadata()?;
+    let mb = b.symlink_metadata()?;
+    if ma.is_symlink() || mb.is_symlink() {
+        return Ok(ma.is_symlink() && mb.is_symlink() && fs::read_link(a)? == fs::read_link(b)?);
+    }
+    if !ma.is_file() || !mb.is_file() {
+        return Err(LlaError::Other(format!(
+            "Cannot compare special file {}",
+            a.display()
+        )));
+    }
+    let (mut x, mut y) = (fs::File::open(a)?, fs::File::open(b)?);
+    let (mut l, mut r) = ([0u8; 32768], [0u8; 32768]);
+    loop {
+        let n = x.read(&mut l)?;
+        if n == 0 {
+            return Ok(y.read(&mut r)? == 0);
+        }
+        y.read_exact(&mut r[..n])?;
+        if l[..n] != r[..n] {
+            return Ok(false);
+        }
+    }
+}
+fn diff_directories(left: &Path, right: &Path, exact: bool) -> Result<()> {
     let left_entries = collect_local_entries(left)?;
     let right_entries = collect_local_entries(right)?;
 
+    let mut changed = BTreeSet::new();
+    if exact {
+        for (key, size) in &left_entries {
+            if right_entries.get(key) == Some(size)
+                && !equal_files(&left.join(key), &right.join(key))?
+            {
+                changed.insert(key.clone());
+            }
+        }
+    }
     render_diff(
+        &changed,
         &left.display().to_string(),
         &right.display().to_string(),
         left_entries,
         right_entries,
+        if exact {
+            "Paths and file contents"
+        } else {
+            "Paths and sizes only. Use --exact to compare contents."
+        },
     )
 }
 
 fn diff_directory_with_git(left: &Path, reference: &str) -> Result<()> {
-    let left_entries = collect_local_entries(left)?;
+    let mut left_entries = collect_local_entries(left)?;
     let git_entries = collect_git_entries(left, reference)?;
+    // A tracked file can be covered by an ignore rule added after the commit.
+    for name in git_entries
+        .keys()
+        .filter(|name| !left_entries.contains_key(*name))
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        if Path::new(&name)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(LlaError::Other("Invalid Git path".into()));
+        }
+        match left.join(&name).symlink_metadata() {
+            Ok(meta) if !meta.is_dir() => {
+                left_entries.insert(name, meta.len());
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+    }
 
     // When comparing against git we treat the git reference as the "left"/baseline
     // side so that additions/removals are reported from the perspective of the
     // working tree (i.e. files that exist locally but not in git show up as added).
+    let changed = super::changes::since_paths(left, reference)?;
     render_diff(
+        &changed,
         &format!("git:{}", reference),
         &left.display().to_string(),
         git_entries,
         left_entries,
+        "Git reference and working tree",
     )
 }
 
@@ -129,7 +199,7 @@ fn diff_files(left: &Path, right: &Path) -> Result<()> {
 
 fn diff_file_with_git(path: &Path, reference: &str) -> Result<()> {
     let repo_root = git_repo_root(path)?;
-    verify_git_reference(&repo_root, reference)?;
+    let oid = super::changes::reference(&repo_root, reference)?;
     let relative = path.strip_prefix(&repo_root).map_err(|_| {
         LlaError::Other(format!(
             "File '{}' is outside the git repository",
@@ -137,15 +207,12 @@ fn diff_file_with_git(path: &Path, reference: &str) -> Result<()> {
         ))
     })?;
     let git_path = to_git_path(relative);
-    let (baseline_bytes, missing_baseline) = match read_git_blob(&repo_root, reference, &git_path)?
-    {
+    let (baseline_bytes, missing_baseline) = match read_git_blob(&repo_root, &oid, &git_path)? {
         Some(bytes) => (bytes, false),
         None => (Vec::new(), true),
     };
     let working_bytes = read_file_bytes(path)?;
-    let note = missing_baseline.then_some(
-        "Note: file does not exist in the selected git reference; treating it as newly added.",
-    );
+    let note = missing_baseline.then_some("File added since the selected Git reference.");
 
     render_file_diff(
         &format!("git:{}:{}", reference, git_path),
@@ -164,6 +231,7 @@ fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
 fn read_git_blob(repo_root: &Path, reference: &str, git_path: &str) -> Result<Option<Vec<u8>>> {
     let spec = format!("{}:{}", reference, git_path);
     let ls_output = Command::new("git")
+        .arg("--literal-pathspecs")
         .arg("ls-tree")
         .arg(reference)
         .arg("--")
@@ -195,23 +263,6 @@ fn read_git_blob(repo_root: &Path, reference: &str, git_path: &str) -> Result<Op
     Ok(Some(output.stdout))
 }
 
-fn verify_git_reference(repo_root: &Path, reference: &str) -> Result<()> {
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--verify")
-        .arg(reference)
-        .current_dir(repo_root)
-        .output()?;
-    if !output.status.success() {
-        return Err(LlaError::Other(format!(
-            "Git reference '{}' is invalid: {}",
-            reference,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(())
-}
-
 fn render_file_diff(
     left_label: &str,
     right_label: &str,
@@ -219,16 +270,16 @@ fn render_file_diff(
     right_bytes: &[u8],
     note: Option<&str>,
 ) -> Result<()> {
-    println!(
-        "{}",
-        format!("Comparing {} → {}", left_label, right_label).bold()
-    );
+    print_comparison(left_label, right_label);
     if let Some(note) = note {
-        println!("{}", note.italic());
+        println!(
+            "{}",
+            report::field_with("Status", note, |s| report::highlight(s))
+        );
     }
 
     if left_bytes == right_bytes {
-        println!("No differences found.");
+        println!("  {}", report::success("No differences found."));
         return Ok(());
     }
 
@@ -236,12 +287,19 @@ fn render_file_diff(
     let right_size = right_bytes.len() as u64;
     let size_delta = right_size as i64 - left_size as i64;
 
-    println!("{}", "Summary:".bold());
+    println!("\n{}", report::heading("Summary"));
     println!(
-        "  Size     {} → {}   {}",
-        colorize_size(left_size),
-        colorize_size(right_size),
-        format_delta_with_percent(size_delta, Some(left_size), Some(right_size))
+        "{}",
+        report::row(
+            2,
+            &[
+                report::label("Size   "),
+                report::highlight(human_size(left_size)),
+                report::muted("→"),
+                report::highlight(human_size(right_size)),
+                format_delta_with_percent(size_delta, Some(left_size), Some(right_size)),
+            ]
+        )
     );
 
     match (str::from_utf8(left_bytes), str::from_utf8(right_bytes)) {
@@ -250,18 +308,38 @@ fn render_file_diff(
             let right_lines = count_lines(right_text);
             let line_delta = right_lines as i64 - left_lines as i64;
             println!(
-                "  Lines    {} → {}   {}",
-                left_lines,
-                right_lines,
-                format_line_delta(line_delta)
+                "{}",
+                report::row(
+                    2,
+                    &[
+                        report::label("Lines  "),
+                        report::text(left_lines),
+                        report::muted("→"),
+                        report::text(right_lines),
+                        format_line_delta(line_delta),
+                    ]
+                )
             );
             println!();
-            print_text_diff(left_label, right_label, left_text, right_text);
+            write_text_diff(
+                std::io::stdout().lock(),
+                left_label,
+                right_label,
+                left_text,
+                right_text,
+            )?;
         }
         _ => {
-            println!("  Content  Binary data (diff not shown)");
-            println!();
-            println!("Binary files differ.");
+            println!(
+                "{}",
+                report::row(
+                    2,
+                    &[
+                        report::label("Content"),
+                        report::warning("Binary files differ.")
+                    ]
+                )
+            );
         }
     }
 
@@ -276,51 +354,73 @@ fn count_lines(text: &str) -> usize {
     }
 }
 
-fn format_line_delta(delta: i64) -> String {
-    if delta == 0 {
-        "0".to_string()
-    } else if theme::is_no_color() {
-        format!("{:+}", delta)
-    } else if delta > 0 {
-        format!("+{}", delta).green().bold().to_string()
-    } else {
-        delta.to_string().red().bold().to_string()
+fn format_line_delta(delta: i64) -> ColoredString {
+    match delta.cmp(&0) {
+        std::cmp::Ordering::Equal => report::muted("0"),
+        std::cmp::Ordering::Greater => report::success(format!("+{delta}")),
+        std::cmp::Ordering::Less => report::danger(delta),
     }
 }
 
-fn print_text_diff(left_label: &str, right_label: &str, left_text: &str, right_text: &str) {
+/// Used by both file comparisons and the finder’s Git patch preview.
+pub(crate) fn patch_line(line: &str) -> ColoredString {
+    if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git ") {
+        report::label(line)
+    } else if line.starts_with('+') {
+        report::success(line)
+    } else if line.starts_with('-') {
+        report::danger(line)
+    } else if line.starts_with("@@") {
+        report::highlight(line)
+    } else if line.starts_with("index ") || line.starts_with("\\ No newline") {
+        report::muted(line)
+    } else {
+        report::text(line)
+    }
+}
+
+/// Escape untrusted file names before building patch headers. Within a hunk
+/// tabs are indentation, but CR must remain visible for CRLF-only changes.
+fn escape_patch_text(text: &str, keep_tabs: bool) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| {
+        (c.is_control() && !(keep_tabs && c == '\t'))
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    let Some(start) = text.find(unsafe_char) else {
+        return text.into();
+    };
+    let mut out = text[..start].to_owned();
+    for c in text[start..].chars() {
+        if unsafe_char(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+fn write_text_diff(
+    mut out: impl std::io::Write,
+    left_label: &str,
+    right_label: &str,
+    left_text: &str,
+    right_text: &str,
+) -> std::io::Result<()> {
     let diff = TextDiff::from_lines(left_text, right_text);
     let diff_text = diff
         .unified_diff()
         .context_radius(3)
-        .header(left_label, right_label)
+        .header(
+            &escape_patch_text(left_label, false),
+            &escape_patch_text(right_label, false),
+        )
         .to_string();
 
-    if theme::is_no_color() {
-        print!("{}", diff_text);
-        if !diff_text.ends_with('\n') {
-            println!();
-        }
-        return;
+    for line in diff_text.split_terminator('\n') {
+        writeln!(out, "{}", patch_line(&escape_patch_text(line, true)))?;
     }
-
-    for line in diff_text.lines() {
-        let styled = if line.starts_with('+') && !line.starts_with("+++") {
-            line.green().to_string()
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            line.red().to_string()
-        } else if line.starts_with("@@") {
-            line.cyan().bold().to_string()
-        } else if line.starts_with("+++") || line.starts_with("---") {
-            line.bold().to_string()
-        } else {
-            line.to_string()
-        };
-        println!("{}", styled);
-    }
-    if !diff_text.ends_with('\n') {
-        println!();
-    }
+    Ok(())
 }
 
 fn collect_local_entries(root: &Path) -> Result<BTreeMap<String, u64>> {
@@ -372,7 +472,14 @@ fn collect_local_entries(root: &Path) -> Result<BTreeMap<String, u64>> {
                 ))
             })?;
 
-        let path_string = rel.to_string_lossy().replace('\\', "/");
+        let path_string = rel
+            .to_str()
+            .ok_or_else(|| LlaError::Other("Cannot compare a non-UTF-8 path".into()))?;
+        let path_string = if cfg!(windows) {
+            path_string.replace('\\', "/")
+        } else {
+            path_string.to_owned()
+        };
         entries.insert(path_string, metadata.len());
     }
 
@@ -407,11 +514,14 @@ fn collect_git_entries(root: &Path, reference: &str) -> Result<BTreeMap<String, 
         relative_git_path.clone()
     };
 
+    let oid = super::changes::reference(&repo_root, reference)?;
     let output = Command::new("git")
+        .arg("--literal-pathspecs")
         .arg("ls-tree")
         .arg("-r")
         .arg("--long")
-        .arg(reference)
+        .arg("-z")
+        .arg(oid)
         .arg("--")
         .arg(&filter_arg)
         .current_dir(&repo_root)
@@ -425,7 +535,7 @@ fn collect_git_entries(root: &Path, reference: &str) -> Result<BTreeMap<String, 
     }
 
     let mut entries = BTreeMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(&output.stdout).split('\0') {
         if line.trim().is_empty() {
             continue;
         }
@@ -463,19 +573,13 @@ fn git_repo_root(path: &Path) -> Result<PathBuf> {
         path.parent().unwrap_or_else(|| Path::new("/"))
     };
 
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .current_dir(cd_target)
-        .output()?;
-    if !output.status.success() {
-        return Err(LlaError::Other(format!(
+    // Match resolve_path's canonical form, including verbatim Windows paths.
+    crate::formatter::git::GitFormatter::repo_root(cd_target).ok_or_else(|| {
+        LlaError::Other(format!(
             "'{}' is not inside a git repository",
             path.display()
-        )));
-    }
-    let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(PathBuf::from(root))
+        ))
+    })
 }
 
 fn to_git_path(path: &Path) -> String {
@@ -500,20 +604,26 @@ fn relativize_git_path(path: &str, prefix: &str) -> Option<String> {
         .map(|stripped| stripped.to_string())
 }
 
+pub(super) fn print_comparison(left: &str, right: &str) {
+    println!("{}", report::heading("Comparing"));
+    println!("{}", report::path_field("Before", left));
+    println!("{}", report::path_field("After", right));
+}
+
 fn render_diff(
+    changed: &BTreeSet<String>,
     left_label: &str,
     right_label: &str,
     left: BTreeMap<String, u64>,
     right: BTreeMap<String, u64>,
+    scope: &str,
 ) -> Result<()> {
-    println!(
-        "{}",
-        format!("Comparing {} → {}", left_label, right_label).bold()
-    );
+    print_comparison(left_label, right_label);
+    println!("{}", report::field("Checks", scope));
 
-    let rows = build_rows(left, right);
+    let rows = build_rows_with_changes(left, right, changed);
     if rows.is_empty() {
-        println!("No differences found.");
+        println!("  {}", report::success("No differences found."));
         return Ok(());
     }
 
@@ -523,7 +633,11 @@ fn render_diff(
     Ok(())
 }
 
-fn build_rows(left: BTreeMap<String, u64>, right: BTreeMap<String, u64>) -> Vec<DiffRow> {
+fn build_rows_with_changes(
+    left: BTreeMap<String, u64>,
+    right: BTreeMap<String, u64>,
+    changed: &BTreeSet<String>,
+) -> Vec<DiffRow> {
     let mut rows = Vec::new();
     let mut keys = BTreeSet::new();
     keys.extend(left.keys().cloned());
@@ -532,7 +646,7 @@ fn build_rows(left: BTreeMap<String, u64>, right: BTreeMap<String, u64>) -> Vec<
     for key in keys {
         match (left.get(&key), right.get(&key)) {
             (Some(l_size), Some(r_size)) => {
-                if l_size != r_size {
+                if l_size != r_size || changed.contains(&key) {
                     rows.push(DiffRow {
                         status: DiffStatus::Modified,
                         path: key,
@@ -567,121 +681,59 @@ fn build_rows(left: BTreeMap<String, u64>, right: BTreeMap<String, u64>) -> Vec<
 }
 
 fn print_table(rows: &[DiffRow]) {
-    let headers = vec![
-        "Status".to_string(),
-        "Path".to_string(),
-        "Left".to_string(),
-        "Right".to_string(),
-        "Δ".to_string(),
-    ];
-    let mut widths: Vec<usize> = headers.iter().map(|h| visible_width(h)).collect();
-    let mut rendered_rows = Vec::with_capacity(rows.len());
-
+    let headers = ["Status", "Path", "Before", "After", "Change"];
+    let mut widths = headers.map(str::len);
+    let mut rendered = Vec::with_capacity(rows.len());
     for row in rows {
-        let status = format_status(&row.status);
-        let path = row.path.clone();
-        let left = row
-            .left_size
-            .map(|s| colorize_size(s).to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let right = row
-            .right_size
-            .map(|s| colorize_size(s).to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let delta = format_delta_with_percent(row.delta(), row.left_size, row.right_size);
-
-        update_width(&mut widths, 0, &status);
-        update_width(&mut widths, 1, &path);
-        update_width(&mut widths, 2, &left);
-        update_width(&mut widths, 3, &right);
-        update_width(&mut widths, 4, &delta);
-
-        rendered_rows.push(vec![status, path, left, right, delta]);
-    }
-
-    let alignments = [false, false, true, true, true];
-    println!("{}", build_row_line(&headers, &widths, &alignments));
-    println!("{}", build_separator_line(&widths));
-    for row in rendered_rows {
-        println!("{}", build_row_line(&row, &widths, &alignments));
-    }
-}
-
-fn build_row_line(values: &[String], widths: &[usize], align_right: &[bool]) -> String {
-    let mut cells = Vec::new();
-    for ((value, width), align) in values.iter().zip(widths).zip(align_right.iter()) {
-        let padded = if *align {
-            pad_left(value, *width)
-        } else {
-            pad_right(value, *width)
-        };
-        cells.push(padded);
-    }
-    cells.join("  ")
-}
-
-fn build_separator_line(widths: &[usize]) -> String {
-    widths
-        .iter()
-        .map(|w| "─".repeat(*w))
-        .collect::<Vec<_>>()
-        .join("  ")
-}
-
-fn update_width(widths: &mut [usize], index: usize, content: &str) {
-    let width = visible_width(content);
-    if width > widths[index] {
-        widths[index] = width;
-    }
-}
-
-fn pad_right(value: &str, width: usize) -> String {
-    let visible = visible_width(value);
-    if visible >= width {
-        value.to_string()
-    } else {
-        format!("{}{}", value, " ".repeat(width - visible))
-    }
-}
-
-fn pad_left(value: &str, width: usize) -> String {
-    let visible = visible_width(value);
-    if visible >= width {
-        value.to_string()
-    } else {
-        format!("{}{}", " ".repeat(width - visible), value)
-    }
-}
-
-fn visible_width(value: &str) -> usize {
-    let stripped = strip_ansi_escapes::strip(value).unwrap_or_default();
-    let plain = String::from_utf8_lossy(&stripped);
-    plain.width()
-}
-
-fn format_status(status: &DiffStatus) -> String {
-    let symbol = status.symbol();
-    let symbol_str = symbol.to_string();
-    if theme::is_no_color() {
-        symbol_str
-    } else {
-        match status {
-            DiffStatus::Added => symbol_str.green().bold().to_string(),
-            DiffStatus::Removed => symbol_str.red().bold().to_string(),
-            DiffStatus::Modified => symbol_str.yellow().bold().to_string(),
+        let cells = [
+            row.status.label(),
+            report::path(report::plain(&row.path)),
+            row.left_size
+                .map(|n| report::highlight(human_size(n)))
+                .unwrap_or_else(|| report::muted("–")),
+            row.right_size
+                .map(|n| report::highlight(human_size(n)))
+                .unwrap_or_else(|| report::muted("–")),
+            format_delta_with_percent(row.delta(), row.left_size, row.right_size),
+        ];
+        for (width, cell) in widths.iter_mut().zip(&cells) {
+            *width = (*width).max(cell.width());
         }
+        rendered.push(cells);
     }
-}
 
-fn colorize_count(count: usize, status: DiffStatus) -> String {
-    if theme::is_no_color() {
-        count.to_string()
-    } else {
-        match status {
-            DiffStatus::Added => count.to_string().green().bold().to_string(),
-            DiffStatus::Removed => count.to_string().red().bold().to_string(),
-            DiffStatus::Modified => count.to_string().yellow().bold().to_string(),
+    // A wide path or small terminal should never push the size columns off
+    // screen. Keep the full name and put its sizes on a continuation line.
+    if 2 + 2 * (widths.len() - 1) + widths.iter().sum::<usize>() > report::width() {
+        for [status, path, left, right, delta] in rendered {
+            println!("{}", report::row(2, &[status, path]));
+            println!(
+                "{}",
+                report::row(4, &[left, report::muted("→"), right, delta])
+            );
         }
+        return;
+    }
+
+    let print_row = |cells: [ColoredString; 5]| {
+        let mut line = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            let padding = " ".repeat(widths[i].saturating_sub(cell.width()));
+            line.push_str("  ");
+            if i > 1 {
+                line.push_str(&padding);
+            }
+            line.push_str(&cell.to_string());
+            if i <= 1 {
+                line.push_str(&padding);
+            }
+        }
+        println!("{line}");
+    };
+    print_row(headers.map(report::label));
+    print_row(widths.map(|width| report::muted("─".repeat(width))));
+    for cells in rendered {
+        print_row(cells);
     }
 }
 
@@ -689,9 +741,9 @@ fn format_delta_with_percent(
     delta: i64,
     left_size: Option<u64>,
     right_size: Option<u64>,
-) -> String {
+) -> ColoredString {
     if delta == 0 {
-        return "0B".to_string();
+        return report::muted("0 B");
     }
     let magnitude = human_size(delta.unsigned_abs());
     let percent = match (left_size, right_size) {
@@ -711,45 +763,15 @@ fn format_delta_with_percent(
         format!("-{}{}", magnitude, percent_str)
     };
 
-    if theme::is_no_color() {
-        text
-    } else if delta > 0 {
-        text.green().bold().to_string()
+    if delta > 0 {
+        report::success(text)
     } else {
-        text.red().bold().to_string()
+        report::danger(text)
     }
 }
 
-fn format_delta(delta: i64) -> String {
-    if delta == 0 {
-        return "0B".to_string();
-    }
-    let magnitude = human_size(delta.unsigned_abs());
-    let text = if delta > 0 {
-        format!("+{}", magnitude)
-    } else {
-        format!("-{}", magnitude)
-    };
-
-    if theme::is_no_color() {
-        text
-    } else if delta > 0 {
-        text.green().bold().to_string()
-    } else {
-        text.red().bold().to_string()
-    }
-}
-
-fn human_size(size: u64) -> String {
-    if size < 1024 {
-        format!("{}B", size)
-    } else if size < 1024 * 1024 {
-        format!("{:.1}K", size as f64 / 1024.0)
-    } else if size < 1024 * 1024 * 1024 {
-        format!("{:.1}M", size as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.1}G", size as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
+fn format_delta(delta: i64) -> ColoredString {
+    format_delta_with_percent(delta, None, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -760,11 +782,11 @@ enum DiffStatus {
 }
 
 impl DiffStatus {
-    fn symbol(&self) -> char {
+    fn label(&self) -> ColoredString {
         match self {
-            DiffStatus::Added => '+',
-            DiffStatus::Removed => '-',
-            DiffStatus::Modified => '~',
+            DiffStatus::Added => report::success("Added"),
+            DiffStatus::Removed => report::danger("Removed"),
+            DiffStatus::Modified => report::warning("Modified"),
         }
     }
 
@@ -868,25 +890,96 @@ fn calculate_stats(rows: &[DiffRow]) -> DiffStats {
 }
 
 fn print_summary(stats: &DiffStats) {
-    println!("{}", "Summary:".bold());
+    println!("\n{}", report::heading("Summary"));
     println!(
-        "  Files    {} added, {} removed, {} changed",
-        colorize_count(stats.added_files, DiffStatus::Added),
-        colorize_count(stats.removed_files, DiffStatus::Removed),
-        colorize_count(stats.modified_files, DiffStatus::Modified)
+        "{}",
+        report::row(
+            2,
+            &[
+                report::label("Files         "),
+                report::success(format!("{} added", stats.added_files)),
+                report::danger(format!("{} removed", stats.removed_files)),
+                report::warning(format!("{} changed", stats.modified_files)),
+            ]
+        )
     );
     println!(
-        "  Sizes    {} added, {} removed",
-        colorize_size(stats.added_bytes).to_string().green(),
-        colorize_size(stats.removed_bytes).to_string().red()
+        "{}",
+        report::row(
+            2,
+            &[
+                report::label("Sizes         "),
+                report::success(format!("{} added", human_size(stats.added_bytes))),
+                report::danger(format!("{} removed", human_size(stats.removed_bytes))),
+            ]
+        )
     );
-    println!("  Net      {}", format_delta(stats.net_bytes));
+    println!(
+        "{}",
+        report::row(
+            2,
+            &[
+                report::label("Net           "),
+                format_delta(stats.net_bytes)
+            ]
+        )
+    );
 
-    if let Some((path, delta)) = &stats.largest_growth {
-        println!("  Largest+ {} {}", format_delta(*delta), path.cyan());
+    for (label, item) in [
+        ("Largest growth", &stats.largest_growth),
+        ("Largest drop  ", &stats.largest_shrink),
+    ] {
+        if let Some((path, delta)) = item {
+            println!(
+                "{}",
+                report::row(
+                    2,
+                    &[
+                        report::label(label),
+                        format_delta(*delta),
+                        report::path(report::plain(path)),
+                    ]
+                )
+            );
+        }
     }
-    if let Some((path, delta)) = &stats.largest_shrink {
-        println!("  Largest- {} {}", format_delta(*delta), path.cyan());
+    println!("\n{}", report::heading("File changes"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_escapes_headers_and_distinguishes_crlf_without_losing_tabs() {
+        let mut out = Vec::new();
+        write_text_diff(
+            &mut out,
+            "before\n+forged",
+            "after\tfile",
+            "\tdata\r\n",
+            "\tdata\n",
+        )
+        .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let plain = console::strip_ansi_codes(&output);
+        assert_eq!(
+            plain.lines().collect::<Vec<_>>(),
+            [
+                r"--- before\n+forged",
+                r"+++ after\tfile",
+                "@@ -1 +1 @@",
+                "-\tdata\\r",
+                "+\tdata",
+            ]
+        );
     }
-    println!();
+
+    #[test]
+    fn diff_exposes_embedded_escapes_and_bidi_controls() {
+        assert_eq!(
+            escape_patch_text("\tx\x1b[32m\t\u{202e}y\u{2069}", true),
+            "\tx\\u{1b}[32m\t\\u{202e}y\\u{2069}"
+        );
+    }
 }

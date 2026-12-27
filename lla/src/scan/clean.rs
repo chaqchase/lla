@@ -1,5 +1,7 @@
 //! Moving things to the trash, deleting them, and showing them in the file manager.
 
+use super::{dupes::Duplicates, history, model::Scan, rules::Rules, safety};
+use lla_plugin_utils::trash::TrashStore;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,7 @@ use std::process::{Command, Stdio};
 pub enum Method {
     Trash,
     Delete,
+    Quarantine,
 }
 
 pub struct Target {
@@ -22,33 +25,108 @@ pub struct Target {
 pub struct Outcome {
     pub trashed: Vec<PathBuf>,
     pub deleted: Vec<PathBuf>,
+    pub quarantined: Vec<(PathBuf, String)>,
     pub failed: Vec<(PathBuf, String)>,
     pub bytes: u64,
 }
 
-pub fn clean(targets: &[Target], method: Method) -> Outcome {
+pub(super) fn clean_checked(
+    targets: &[Target],
+    method: Method,
+    rules: &Rules,
+    scan: &Scan,
+    dupes: Option<&Duplicates>,
+    state: &Path,
+) -> Outcome {
     let mut outcome = Outcome::default();
+    let store = TrashStore::for_plugin_data();
     for target in targets {
-        let delete = method == Method::Delete || target.permanent;
-        let result = if delete {
-            remove(&target.path)
-        } else {
-            trash(&target.path)
-        };
+        let result = record_action(target, method, state, || {
+            let path = &target.path;
+            let old = scan.locate(path).ok_or("path is no longer in this scan")?;
+            // Reload persisted pins as another process may have protected a path
+            // after confirmation. Session-only pins on the original rules stay active.
+            let mut current = rules.clone();
+            safety::configure(&mut current).map_err(|e| e.to_string())?;
+            safety::recheck(path, &current, Some(old))?;
+            if let Some(dupes) = dupes {
+                if dupes.incomplete {
+                    return Err("duplicate verification incomplete, rescan first".into());
+                }
+                dupes.verify_survivors(path, targets)?;
+            }
+            perform(target, method, &store)
+        });
         match result {
-            Ok(()) => {
+            Ok(id) => {
                 outcome.bytes += target.size;
-                if delete {
-                    forget_trash_info(&target.path);
+                if let Some(id) = id {
+                    outcome.quarantined.push((target.path.clone(), id));
+                } else if method == Method::Delete || target.permanent {
                     outcome.deleted.push(target.path.clone());
                 } else {
                     outcome.trashed.push(target.path.clone());
                 }
             }
-            Err(error) => outcome.failed.push((target.path.clone(), error)),
+            Err(err) => outcome.failed.push((target.path.clone(), err)),
         }
     }
     outcome
+}
+
+pub(super) fn execute(
+    target: &Target,
+    method: Method,
+    state: &Path,
+    store: &TrashStore,
+) -> Result<Option<String>, String> {
+    record_action(target, method, state, || perform(target, method, store))
+}
+
+fn record_action(
+    target: &Target,
+    method: Method,
+    state: &Path,
+    run: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    let action = match method {
+        Method::Quarantine => "quarantine",
+        Method::Trash if !target.permanent => "trash",
+        _ => "delete",
+    };
+    let mut record = history::Record::start(state, &target.path, action, target.size)
+        .map_err(|e| e.to_string())?;
+    let result = run();
+    match &result {
+        Ok(id) => {
+            record.state = "done".into();
+            record.restore_id = id.clone();
+        }
+        Err(err) => {
+            record.state = "failed".into();
+            record.error = Some(err.clone());
+        }
+    }
+    record.commit().map_err(|e| {
+        format!(
+            "check the source and history before retrying, could not finalize cleanup record: {e}"
+        )
+    })?;
+    result
+}
+
+fn perform(target: &Target, method: Method, store: &TrashStore) -> Result<Option<String>, String> {
+    match method {
+        Method::Quarantine if target.permanent => {
+            Err("choose an item outside system Trash to quarantine".into())
+        }
+        Method::Quarantine => store.put(&target.path).map(|entry| Some(entry.id)),
+        Method::Trash if !target.permanent => trash(&target.path).map(|_| None),
+        _ => remove(&target.path).map(|_| {
+            forget_trash_info(&target.path);
+            None
+        }),
+    }
 }
 
 fn trash(path: &Path) -> Result<(), String> {
@@ -195,6 +273,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quarantine_and_restore_preserve_replacement_files() {
+        let state = tempfile::tempdir().unwrap();
+        let store = TrashStore::new(state.path().join("managed"));
+        let path = state.path().join("notes.txt");
+        fs::write(&path, "important").unwrap();
+        let target = Target {
+            path: path.clone(),
+            size: 9,
+            permanent: false,
+        };
+        let id = execute(&target, Method::Quarantine, state.path(), &store)
+            .unwrap()
+            .unwrap();
+        assert!(!path.exists());
+        fs::write(&path, "new").unwrap();
+        let restored = store.restore(&id).unwrap();
+        assert_ne!(path, restored);
+        assert_eq!(fs::read_to_string(restored).unwrap(), "important");
+        assert_eq!(fs::read_to_string(path).unwrap(), "new");
+    }
+
+    #[test]
     fn deletes_read_only_trees() {
         let root = tempfile::TempDir::new().unwrap();
         let dir = root.path().join("mod/cache");
@@ -205,17 +305,26 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
         }
-        let outcome = clean(
-            &[Target {
+        #[cfg(windows)]
+        {
+            let file = dir.join("file");
+            let mut permissions = fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&file, permissions).unwrap();
+            assert!(fs::metadata(&file).unwrap().permissions().readonly());
+        }
+        execute(
+            &Target {
                 path: root.path().join("mod"),
                 size: 1,
                 permanent: false,
-            }],
+            },
             Method::Delete,
-        );
-        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+            root.path(),
+            &TrashStore::new(root.path().join("managed")),
+        )
+        .unwrap();
         assert!(!root.path().join("mod").exists());
-        assert_eq!(outcome.deleted.len(), 1);
     }
 
     #[test]
@@ -226,15 +335,17 @@ mod tests {
         fs::write(bin.join("$RAB12CD.mp4"), "data").unwrap();
         fs::write(bin.join("$IAB12CD.mp4"), "record").unwrap();
         fs::write(bin.join("$IOTHER.txt"), "record").unwrap();
-        let outcome = clean(
-            &[Target {
+        execute(
+            &Target {
                 path: bin.join("$RAB12CD.mp4"),
                 size: 4,
                 permanent: true,
-            }],
+            },
             Method::Trash,
-        );
-        assert_eq!(outcome.deleted.len(), 1);
+            root.path(),
+            &TrashStore::new(root.path().join("managed")),
+        )
+        .unwrap();
         assert!(!bin.join("$IAB12CD.mp4").exists());
         assert!(bin.join("$IOTHER.txt").exists());
     }

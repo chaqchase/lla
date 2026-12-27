@@ -452,13 +452,23 @@ fn visible_width(value: &str) -> usize {
 }
 
 pub struct LlaDialoguerTheme {
-    colors: std::collections::HashMap<String, String>,
+    colors: std::collections::HashMap<String, colored::Color>,
     symbols: std::collections::HashMap<String, String>,
     padding: usize,
 }
 
 impl LlaDialoguerTheme {
     pub fn new(colors: std::collections::HashMap<String, String>) -> Self {
+        Self::from_colors(
+            colors
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        )
+    }
+
+    /// Preserve RGB colors when the calling application has a custom palette.
+    pub fn from_colors(colors: std::collections::HashMap<String, colored::Color>) -> Self {
         Self {
             colors,
             symbols: Self::default_symbols(),
@@ -510,8 +520,11 @@ impl LlaDialoguerTheme {
         self
     }
 
-    fn get_color(&self, key: &str) -> &str {
-        self.colors.get(key).map(|s| s.as_str()).unwrap_or("white")
+    fn get_color(&self, key: &str) -> colored::Color {
+        self.colors
+            .get(key)
+            .copied()
+            .unwrap_or(colored::Color::White)
     }
 
     fn get_symbol(&self, key: &str) -> &str {

@@ -2,21 +2,14 @@ use lla_plugin_sdk::{
     interface::proto, manifest_action_infos, response, value, ActionArguments, ActionArgumentsExt,
     ActionError, DecoratedEntryExt, Plugin,
 };
+use lla_plugin_utils::git_history::{self, History as GitStats, Mode};
 use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct GitStats {
-    churn: u64,
-    commits: u64,
-    dirty: bool,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RiskInfo {
@@ -31,14 +24,13 @@ struct RiskInfo {
 struct ChangeRiskPlugin;
 
 impl ChangeRiskPlugin {
-    fn analyze(path: &Path) -> Option<RiskInfo> {
+    fn analyze(path: &Path, git: GitStats) -> Option<RiskInfo> {
         if !path.is_file() {
             return None;
         }
         let metadata = path.metadata().ok()?;
         let source = read_source(path, metadata.len());
         let (lines, structural_markers) = source.as_deref().map(source_metrics).unwrap_or_default();
-        let git = git_stats(path).unwrap_or_default();
         Some(score_risk(
             path,
             metadata.len(),
@@ -48,8 +40,8 @@ impl ChangeRiskPlugin {
         ))
     }
 
-    fn decorate(mut entry: proto::DecoratedEntry) -> proto::DecoratedEntry {
-        if let Some(info) = Self::analyze(Path::new(&entry.path)) {
+    fn decorate(mut entry: proto::DecoratedEntry, git: GitStats) -> proto::DecoratedEntry {
+        if let Some(info) = Self::analyze(Path::new(&entry.path), git) {
             entry.insert_field("change_risk_level", value::string(info.level), info.level);
             entry.insert_field(
                 "change_risk_score",
@@ -76,7 +68,10 @@ impl ChangeRiskPlugin {
     }
 
     fn inspect(path: PathBuf) -> Result<proto::TypedValue, ActionError> {
-        let info = Self::analyze(&path).ok_or_else(|| {
+        let git = git_history::load([path.as_path()], Mode::Risk)
+            .remove(&path)
+            .unwrap_or_default();
+        let info = Self::analyze(&path, git).ok_or_else(|| {
             ActionError::invalid_argument(
                 "path",
                 format!("path is not a readable file: {}", path.display()),
@@ -98,7 +93,7 @@ impl ChangeRiskPlugin {
 
 impl Plugin for ChangeRiskPlugin {
     fn decorate_entry(&mut self, entry: proto::DecoratedEntry) -> proto::DecoratedEntry {
-        Self::decorate(entry)
+        self.decorate_batch(vec![entry], "git").pop().unwrap()
     }
 
     fn decorate_batch(
@@ -106,7 +101,18 @@ impl Plugin for ChangeRiskPlugin {
         entries: Vec<proto::DecoratedEntry>,
         _format: &str,
     ) -> Vec<proto::DecoratedEntry> {
-        entries.into_iter().map(Self::decorate).collect()
+        let paths = entries
+            .iter()
+            .map(|e| Path::new(&e.path))
+            .filter(|path| path.is_file());
+        let mut stats = git_history::load(paths, Mode::Risk);
+        entries
+            .into_iter()
+            .map(|entry| {
+                let git = stats.remove(Path::new(&entry.path)).unwrap_or_default();
+                Self::decorate(entry, git)
+            })
+            .collect()
     }
 
     fn format_field(&mut self, entry: proto::DecoratedEntry, format: String) -> Option<String> {
@@ -257,70 +263,6 @@ fn score_risk(
     }
 }
 
-fn git_stats(path: &Path) -> Option<GitStats> {
-    let root = repository_root(path)?;
-    let relative = path.strip_prefix(&root).ok()?;
-    let log = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["log", "--format=commit", "--numstat", "--"])
-        .arg(relative)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !log.status.success() {
-        return None;
-    }
-    let mut stats = parse_git_stats(&String::from_utf8_lossy(&log.stdout));
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["status", "--porcelain", "--"])
-        .arg(relative)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    stats.dirty = status.status.success() && !status.stdout.is_empty();
-    Some(stats)
-}
-
-fn parse_git_stats(output: &str) -> GitStats {
-    let mut stats = GitStats::default();
-    for line in output.lines() {
-        if line == "commit" {
-            stats.commits += 1;
-            continue;
-        }
-        let mut fields = line.split('\t');
-        let additions = fields.next().and_then(|value| value.parse::<u64>().ok());
-        let deletions = fields.next().and_then(|value| value.parse::<u64>().ok());
-        if let (Some(additions), Some(deletions)) = (additions, deletions) {
-            stats.churn = stats
-                .churn
-                .saturating_add(additions.saturating_add(deletions));
-        }
-    }
-    stats
-}
-
-fn repository_root(path: &Path) -> Option<PathBuf> {
-    let start = path.parent()?;
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(start)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string()))
-}
-
 fn lower_name(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -373,13 +315,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_churn_and_commit_counts() {
-        let stats = parse_git_stats("commit\n10\t5\tsrc/lib.rs\ncommit\n3\t2\tsrc/lib.rs\n");
-        assert_eq!(stats.commits, 2);
-        assert_eq!(stats.churn, 20);
-    }
-
-    #[test]
     fn generated_files_remain_low_risk() {
         let info = score_risk(
             Path::new("dist/app.min.js"),
@@ -390,6 +325,7 @@ mod tests {
                 churn: 20_000,
                 commits: 100,
                 dirty: true,
+                ..Default::default()
             },
         );
         assert_eq!(info.level, "low");

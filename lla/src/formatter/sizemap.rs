@@ -2,7 +2,7 @@ use super::render_entry_name;
 use super::FileFormatter;
 use crate::error::Result;
 use crate::plugin::PluginManager;
-use crate::theme::{self, ColorValue};
+use crate::theme;
 use crate::utils::color::{self, colorize_file_name_as, FileKind};
 use crate::utils::icons::format_with_icon_as;
 use colored::*;
@@ -98,9 +98,7 @@ impl SizeMapFormatter {
             ("█".color(color), "▓".color(color))
         };
 
-        let empty = "⋅".color(theme::color_value_to_color(&ColorValue::Named(
-            "bright black".to_string(),
-        )));
+        let empty = "⋅".color(theme::palette::current().muted.colored());
 
         let filled = if filled_width > 0 {
             bar_char.to_string().repeat(filled_width - 1)

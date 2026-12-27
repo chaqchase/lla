@@ -22,8 +22,8 @@ irm https://raw.githubusercontent.com/chaqchase/lla/main/install.ps1 | iex
 
 It detects AMD64 or ARM64, verifies `SHA256SUMS`, installs to
 `%LOCALAPPDATA%\Programs\lla`, and adds that directory to the user `PATH`.
-Download `install.ps1` first to use its `-Version`, `-InstallDir`, or
-`-NoPathUpdate` options.
+Download `install.ps1` first to use its `-Version`, `-InstallDir` or
+`-NoPathUpdate` options. The [preview installer](#preview-channel) adds `-Channel`.
 
 ## Install with a package manager
 
@@ -51,9 +51,11 @@ sudo mv lla /usr/local/bin/lla
 Linux releases include GNU binaries for amd64, arm64, and i686. Static musl
 binaries are available as `lla-linux-amd64-musl` and
 `lla-linux-arm64-musl`; the install script selects them on musl systems. Static
-musl builds support core listing, formatting, search, archives, themes,
-configuration, and upgrades, but not dynamically loaded plugins. The 32-bit x86
-`.apk` is a GNU-based legacy package.
+musl builds support core listing, formatting, search, archives, themes and
+configuration. They cannot load native shared libraries. On 32-bit x86 Alpine,
+install and update the `.x86.apk` package through `apk`. The standalone i686
+download and `lla upgrade` for i686 require GNU/Linux. The 64-bit musl builds
+support WASM components. Both 32-bit Linux builds omit the WASM runtime.
 
 NetBSD releases include `lla-netbsd-amd64`, which the install script selects on
 NetBSD amd64. It is built natively with the default feature set: native dynamic
@@ -64,7 +66,7 @@ published for NetBSD; native plugins can still be built and installed locally.
 Windows releases include `lla-windows-amd64.exe` and
 `lla-windows-arm64.exe`, built natively with `wasm-plugins`. Matching
 `plugins-windows-amd64.zip` and `plugins-windows-arm64.zip` archives contain
-native DLLs and WASM components. Windows reports file size and timestamps
+native DLLs. Both executables also run WASM components. Windows reports file size and timestamps
 normally, synthesizes Unix-style permission columns from file type and the
 read-only attribute, and returns null or `-` for Unix-only ownership, inode,
 hard-link, xattr, security-context, and mount metadata. Supported systems are
@@ -125,6 +127,78 @@ verify `SHA256SUMS`, and atomically replace the executable. It targets the
 currently running executable unless `--path` is provided. NetBSD amd64 upgrades
 select the `lla-netbsd-amd64` release asset. Windows upgrades select the matching
 `.exe` asset and use a Windows-safe self-replacement path.
+
+## Preview channel
+
+Stable installations and package managers stay on stable. Previews are opt-in
+GitHub prereleases. Check [available builds](https://github.com/chaqchase/lla/releases)
+before using a specific version.
+
+### Try a separate copy from 0.9.3
+
+Version 0.9.3 supports an exact tag and output path. Once the preview is
+available, choose an unused filename. The following commands leave your
+usual `lla` executable in place.
+
+On Linux or macOS, run these commands in a writable directory.
+
+```bash
+lla upgrade --version v0.9.4-preview.3 --path ./lla-preview
+./lla-preview --version
+./lla-preview doctor
+```
+
+In PowerShell, run the equivalent commands.
+
+```powershell
+lla upgrade --version v0.9.4-preview.3 --path .\lla-preview.exe
+.\lla-preview.exe --version
+.\lla-preview.exe doctor
+```
+
+If you already have a separate preview.1 executable, run
+`./lla-preview upgrade --channel preview` to update that copy. Check the
+new report layout with `./lla-preview project` and compare
+`./lla-preview doctor` with `./lla-preview --no-color doctor`.
+
+A second executable still shares your usual settings and plugins. For a first
+test, run `./lla-preview -F` in a large folder. Start typing as soon as the
+prompt appears. Move to a match as more files arrive and press `Esc` to
+cancel. See [finder controls](navigation.md#fuzzy-view) for more.
+Run `lla --version` to check your original copy. Remove the separate file
+when you finish testing.
+
+### Follow a channel
+
+Starting with 0.9.4 previews, `upgrade` follows the running executable's
+channel. This choice is independent of your profile. A preview uses prebuilt
+plugins from its exact tag. Check `lla --version` for the `-preview.N` suffix.
+
+To switch a standalone installation in place, use `lla upgrade --channel preview`.
+To return to stable, run `lla upgrade --channel stable`, even if the stable
+version is lower. For a separate copy, invoke that executable instead, for
+example `./lla-preview upgrade --channel stable`.
+
+The preview selector checks the first 100 GitHub releases and chooses the
+highest published `vX.Y.Z-preview.N` newer than the stable versions in that
+list. If no preview qualifies or checksums fail, it leaves your copy alone.
+Use `--version` or PowerShell's `-Version` separately from channel selection.
+
+### Fresh installation
+
+On a system with no existing installation, the tagged Bash installer can
+select the latest eligible preview. It requires Python 3.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/chaqchase/lla/v0.9.4-preview.3/install.sh | bash -s -- --channel preview
+```
+
+On Windows, download the [tagged PowerShell installer](https://raw.githubusercontent.com/chaqchase/lla/v0.9.4-preview.3/install.ps1).
+Run it from the download directory to keep the preview off your PATH.
+
+```powershell
+.\install.ps1 -Channel preview -InstallDir "$HOME\lla-preview" -NoPathUpdate
+```
 
 ## Next steps
 

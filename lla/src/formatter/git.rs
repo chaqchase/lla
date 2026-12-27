@@ -95,7 +95,9 @@ struct FileGitStatus {
 }
 
 #[derive(Debug, Default)]
-struct RepoStatus {
+pub(crate) struct RepoStatus {
+    pub(crate) origins: HashMap<String, String>,
+    folders: HashMap<String, FileGitStatus>,
     entries: HashMap<String, FileGitStatus>,
     staged: usize,
     unstaged: usize,
@@ -194,15 +196,51 @@ impl FileGitStatus {
 }
 
 impl RepoStatus {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .iter()
+            .map(|(name, item)| (name.as_str(), item.raw.as_str()))
+    }
+    pub(crate) fn code(&self, path: &str) -> String {
+        let s = self.status_for(path);
+        if s.raw == ".." {
+            ".".into()
+        } else {
+            s.raw
+        }
+    }
+
     fn status_for(&self, path: &str) -> FileGitStatus {
         self.entries
             .get(path)
+            .or_else(|| self.folders.get(path))
             .cloned()
             .unwrap_or_else(FileGitStatus::clean)
     }
 
     fn record(&mut self, path: &str, status: FileGitStatus) {
         self.update_counts(&status);
+        let mut ancestor = path;
+        while let Some((dir, _)) = ancestor.rsplit_once('/') {
+            self.folders
+                .entry(dir.into())
+                .and_modify(|current| {
+                    if status.is_conflict() || current.is_untracked() {
+                        *current = status.clone();
+                    } else if !current.is_conflict() && !status.is_untracked() {
+                        let index = current.has_staged_change() || status.has_staged_change();
+                        let work = current.has_worktree_change() || status.has_worktree_change();
+                        *current = FileGitStatus::from_raw(match (index, work) {
+                            (true, true) => "MM",
+                            (true, false) => "M.",
+                            (false, true) => ".M",
+                            _ => "..",
+                        });
+                    }
+                })
+                .or_insert_with(|| status.clone());
+            ancestor = dir;
+        }
         self.entries.insert(path.to_string(), status);
     }
 
@@ -285,8 +323,11 @@ fn parse_status_v2_z(bytes: &[u8]) -> (GitInfo, RepoStatus) {
             "2" => {
                 // Renames and copies are followed by a separate record holding the
                 // original path, which is not listed in the working tree.
-                records.next();
-                split_fields(rest, 8)
+                let fields = split_fields(rest, 8);
+                if let (Some(old), Some(new)) = (records.next(), fields.1) {
+                    status.origins.insert(new.into(), old);
+                }
+                fields
             }
             "u" => split_fields(rest, 9),
             "?" => (Some("??"), Some(rest)),
@@ -445,7 +486,16 @@ fn git_command(root: &Path) -> Command {
         .current_dir(root)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .args(["-c", "core.quotepath=off", "-c", "log.follow=false"]);
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotepath=off",
+            "-c",
+            "log.follow=false",
+        ]);
     command
 }
 
@@ -509,7 +559,7 @@ impl EntryKeys {
 }
 
 impl GitFormatter {
-    fn repo_root(dir: &Path) -> Option<PathBuf> {
+    pub(crate) fn repo_root(dir: &Path) -> Option<PathBuf> {
         let output = git_command(dir)
             .args(["rev-parse", "--show-toplevel"])
             .output()
@@ -521,7 +571,51 @@ impl GitFormatter {
         std::fs::canonicalize(root).ok()
     }
 
-    fn load_status(root: &Path) -> (GitInfo, RepoStatus) {
+    pub(crate) fn overview(root: &Path) -> Result<(String, usize, usize, usize, usize)> {
+        let out = git_command(root)
+            .args([
+                "--no-optional-locks",
+                "status",
+                "-b",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(crate::error::LlaError::Other(
+                "Git status unavailable".into(),
+            ));
+        }
+        let (info, status) = parse_status_v2_z(&out.stdout);
+        Ok((
+            info.branch,
+            status.staged,
+            status.unstaged,
+            status.untracked,
+            status.conflicts,
+        ))
+    }
+    pub(crate) fn read_changes(root: &Path) -> Result<RepoStatus> {
+        let out = git_command(root)
+            .args([
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(crate::error::LlaError::Other(format!(
+                "Cannot read Git changes: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(parse_status_v2_z(&out.stdout).1)
+    }
+
+    fn load_status(root: &Path) -> Result<(GitInfo, RepoStatus)> {
         let output = git_command(root)
             .args([
                 "status",
@@ -533,7 +627,11 @@ impl GitFormatter {
             .output();
         let (mut info, status) = match output {
             Ok(output) if output.status.success() => parse_status_v2_z(&output.stdout),
-            _ => (GitInfo::default(), RepoStatus::default()),
+            _ => {
+                return Err(crate::error::LlaError::Other(
+                    "Git status unavailable. Run git status to inspect this repository.".into(),
+                ))
+            }
         };
 
         if info.branch.is_empty() {
@@ -569,7 +667,7 @@ impl GitFormatter {
             info.head.truncate(8);
         }
 
-        (info, status)
+        Ok((info, status))
     }
 
     /// Entries (files and directories) that have committed history and can
@@ -790,8 +888,8 @@ impl GitFormatter {
         let branch_color = Self::get_theme_color(&theme.colors.executable);
         let upstream_color = Self::get_theme_color(&theme.colors.symlink);
         let hash_color = Self::get_theme_color(&theme.colors.symlink);
-        let ahead_color = Self::get_theme_color(&ColorValue::Named("yellow".to_string()));
-        let behind_color = Self::get_theme_color(&ColorValue::Named("red".to_string()));
+        let ahead_color = crate::theme::palette::current().warning.colored();
+        let behind_color = crate::theme::palette::current().danger.colored();
 
         let branch_label = if info.branch.is_empty() {
             "HEAD".to_string()
@@ -983,10 +1081,10 @@ impl FileFormatter for GitFormatter {
         };
         let root = match GitFormatter::repo_root(probe_dir) {
             Some(root) => root,
-            None => return Ok("Not a git repository".red().to_string()),
+            None => return Ok(theme::report::warning("Not a git repository").to_string()),
         };
 
-        let (git_info, repo_status) = GitFormatter::load_status(&root);
+        let (git_info, repo_status) = GitFormatter::load_status(&root)?;
         let keys = EntryKeys::new(files, &root);
         let commits = GitFormatter::last_commits(&root, &keys, &repo_status);
         let base_rows = GitFormatter::base_rows(
@@ -1320,7 +1418,7 @@ mod tests {
         std::fs::write(dir.join("café.txt"), "").unwrap();
 
         let root = GitFormatter::repo_root(dir).unwrap();
-        let (_, status) = GitFormatter::load_status(&root);
+        let (_, status) = GitFormatter::load_status(&root).unwrap();
         assert!(status.status_for("my notes.txt").is_untracked());
         assert!(status.status_for("café.txt").is_untracked());
         assert!(status.status_for("tracked file.txt").has_worktree_change());

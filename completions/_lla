@@ -15,33 +15,41 @@ _lla() {
 
     local context curcontext="$curcontext" state line
     _arguments "${_arguments_options[@]}" \
-'--search=[Search file contents with ripgrep for the given pattern]: : ' \
+'--since=[Compare changes against a Git reference]: : ' \
+'*--where=[Filter by a plugin field, e.g. '\''change_risk_score >= 70'\'']:EXPR: ' \
+'(-F --fuzzy --dirs --contents)--search=[Search file contents with ripgrep for the given pattern]: : ' \
 '--search-context=[Number of context lines to show before and after matches (default: 2)]: : ' \
 '-d+[Set the depth for tree listing (default from config)]: : ' \
 '--depth=[Set the depth for tree listing (default from config)]: : ' \
 '--hyperlink=[Emit OSC 8 file hyperlinks (always, auto, never)]:WHEN:(always auto automatic never)' \
 '--color=[Control ANSI colors. Use always for pipes and previews]:WHEN:(auto always never)' \
-'-s+[Sort files by name, size, or date]: :(name size date)' \
-'--sort=[Sort files by name, size, or date]: :(name size date)' \
+'-s+[Sort files by name, size, date or a sortable plugin field]: : ' \
+'--sort=[Sort files by name, size, date or a sortable plugin field]: : ' \
 '-f+[Filter files by name or extension]: : ' \
 '--filter=[Filter files by name or extension]: : ' \
 '*--preset=[Apply a named filter preset defined in your config]: : ' \
 '--size=[Filter by file size (e.g., '\''>10M'\'', '\''5K..2G'\'')]: : ' \
 '--modified=[Filter by modified time (e.g., '\''<7d'\'', '\''2023-01-01..2023-12-31'\'')]: : ' \
 '--created=[Filter by creation time using the same syntax as --modified]: : ' \
-'*--refine=[Refine a previous listing (or cache) without re-walking the filesystem using additional filters]: : ' \
-'*--enable-plugin=[Enable specific plugins]: : ' \
-'*--search-pipe=[After --search finishes, run plugin action(s) on matching files (syntax: plugin:action\[:arg...\])]: : ' \
-'*--disable-plugin=[Disable specific plugins]: : ' \
+'*--refine=[Apply an additional filter to this listing]: : ' \
+'*--enable-plugin=[Enable a plugin for this invocation (repeatable)]: : ' \
+'(--json --ndjson --csv --print0)*--search-pipe=[After --search finishes, run plugin action(s) on matching files (syntax: plugin:action\[:arg...\])]: : ' \
+'*--disable-plugin=[Disable a plugin for this invocation (repeatable)]: : ' \
 '--plugins-dir=[Specify the plugins directory]: : ' \
 '--permission-format=[Format for displaying permissions (symbolic, octal, binary, verbose, compact)]: :(symbolic octal binary verbose compact)' \
-'--date-format=[Format absolute dates in long format using chrono strftime syntax (e.g., '\''%Y-%m-%d %H:%M'\'')]: : ' \
+'--date-format=[Format absolute dates in long format using strftime syntax (e.g., '\''%Y-%m-%d %H:%M'\'')]: : ' \
 '-h[Print help information]' \
 '--help[Print help information]' \
 '-V[Print version information]' \
 '--version[Print version information]' \
 '--license[Print the MIT license]' \
-'--json[Output a single JSON array]' \
+'--changed[Select Git changes, including untracked files]' \
+'(--changed --search -F --fuzzy --dirs --contents --watch --json --ndjson --csv --print0)--explore[Browse folders, preview and manage files interactively]' \
+'(--search --search-pipe -F --fuzzy --dirs --contents --csv --json --print0)--watch[Refresh listings on changes, or stream --ndjson events]' \
+'--strict[Fail on incomplete traversal, including safety limits]' \
+'(--search)--print0[Write selected paths separated by NUL]' \
+'--builtin[Use a built-in command instead of a shortcut]' \
+'--json[List as one JSON array. With --search, stream ripgrep events]' \
 '--ndjson[Output newline-delimited JSON (one object per line)]' \
 '--csv[Output CSV with header row]' \
 '--pretty[Pretty print JSON (only applies to --json)]' \
@@ -125,6 +133,7 @@ _lla() {
             (diff)
 _arguments "${_arguments_options[@]}" \
 '--git-ref=[Git reference to compare against (default: HEAD)]: : ' \
+'--exact[Compare contents of equal-sized files]' \
 '--git[Compare the directory against a git reference instead of another directory]' \
 '-h[Print help information]' \
 '--help[Print help information]' \
@@ -142,26 +151,100 @@ _arguments "${_arguments_options[@]}" \
 '--setup[Setup shell integration for seamless directory jumping]' \
 '-h[Print help information]' \
 '--help[Print help information]' \
+'::query -- Filter bookmarks and history:' \
 && ret=0
 ;;
 (scan)
 _arguments "${_arguments_options[@]}" \
-'--top=[How many items to list per section in the summary (default: 10)]:N: ' \
+'--top=[Limit each summary section (default: 10)]:N: ' \
+'*--pin=[Protect a path during this scan (repeatable)]:PATH:_files' \
+'--protect=[Persistently protect a file or folder]:PATH:_files' \
+'--unprotect=[Remove a persistent pin]:PATH:_files' \
+'--restore=[Restore a managed quarantine item without overwriting]:ID: ' \
+'--save=[Save uncapped usage totals to a new file]:FILE:_files' \
+'--compare=[Compare this scan with a saved usage baseline]:ID_OR_FILE: ' \
+'--retain=[Keep the newest N managed baselines (default: 10)]:N: ' \
 '--report[Print a summary instead of opening the interactive view]' \
 '(--report)--json[Print the results as JSON]' \
-'--no-duplicates[Skip looking for duplicate files after the scan]' \
+'--no-duplicates[Skip duplicate verification]' \
+'(--json --report --save --compare --remember)--quarantine[Use managed quarantine instead of system Trash for d]' \
+'--pins[List persistent protections]' \
+'--history[Show cleanup results and available restore IDs]' \
+'--remember[Save a managed baseline for this scan]' \
+'--baselines[List local disk usage baselines]' \
+'--clear-baselines[Clear managed usage baselines, keeping recovery data]' \
 '-h[Print help information]' \
 '--help[Print help information]' \
-'::path -- Folder to scan instead of your home folder:' \
+'::path -- Folder to scan instead of your home folder:_files -/' \
+&& ret=0
+;;
+(snapshot)
+_arguments "${_arguments_options[@]}" \
+'-h[Print help information]' \
+'--help[Print help information]' \
+":: :_lla__snapshot_commands" \
+"*::: :->snapshot" \
+&& ret=0
+
+    case $state in
+    (snapshot)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:lla-snapshot-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" \
+'-o+[]: : ' \
+'--output=[]: : ' \
+'--hash[Read and hash regular files]' \
+'--json[Print a JSON summary]' \
+'-h[Print help information]' \
+'--help[Print help information]' \
+'::root:' \
+&& ret=0
+;;
+(diff)
+_arguments "${_arguments_options[@]}" \
+'--json[Print a JSON summary]' \
+'-h[Print help information]' \
+'--help[Print help information]' \
+':before:' \
+'::after:' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" \
+'*::subcommand -- The subcommand whose help message to display:' \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(project)
+_arguments "${_arguments_options[@]}" \
+'--json[Show project data as JSON]' \
+'-h[Print help information]' \
+'--help[Print help information]' \
+'::path:' \
+&& ret=0
+;;
+(doctor)
+_arguments "${_arguments_options[@]}" \
+'--json[Print diagnostic records as JSON]' \
+'-h[Print help information]' \
+'--help[Print help information]' \
 && ret=0
 ;;
 (install)
 _arguments "${_arguments_options[@]}" \
 '--git=[Install a plugin from a GitHub repository URL]: : ' \
 '--dir=[Install a plugin from a local directory]: : ' \
-'--prebuilt[Install plugins from the latest prebuilt release (default)]' \
+'()--all[Explicitly install every plugin in the selected source]' \
+'--prebuilt[Install prebuilt plugins for this release channel (default)]' \
 '-h[Print help information]' \
 '--help[Print help information]' \
+'*::names -- Install only the named plugins:' \
 && ret=0
 ;;
 (plugin)
@@ -184,7 +267,47 @@ _arguments "${_arguments_options[@]}" \
         (( CURRENT += 1 ))
         curcontext="${curcontext%:*:*}:lla-plugin-command-$line[1]:"
         case $line[1] in
-            (run)
+            (search)
+_arguments "${_arguments_options[@]}" \
+'-h[Print help information]' \
+'--help[Print help information]' \
+'::term:' \
+&& ret=0
+;;
+(fields)
+_arguments "${_arguments_options[@]}" \
+'-h[Print help information]' \
+'--help[Print help information]' \
+&& ret=0
+;;
+(doctor)
+_arguments "${_arguments_options[@]}" \
+'-h[Print help information]' \
+'--help[Print help information]' \
+&& ret=0
+;;
+(remove)
+_arguments "${_arguments_options[@]}" \
+'-h[Print help information]' \
+'--help[Print help information]' \
+':plugin:' \
+&& ret=0
+;;
+(info)
+_arguments "${_arguments_options[@]}" \
+'-h[Print help information]' \
+'--help[Print help information]' \
+':plugin:' \
+&& ret=0
+;;
+(permissions)
+_arguments "${_arguments_options[@]}" \
+'-h[Print help information]' \
+'--help[Print help information]' \
+':plugin:' \
+&& ret=0
+;;
+(run)
 _arguments "${_arguments_options[@]}" \
 '--output=[]: :(human json ndjson csv)' \
 '-h[Print help information]' \
@@ -196,7 +319,7 @@ _arguments "${_arguments_options[@]}" \
 ;;
 (migrate)
 _arguments "${_arguments_options[@]}" \
-'--prebuilt[Use the official 0.6.0 prebuilt plugin bundle]' \
+'--prebuilt[Use the official prebuilt plugin bundle]' \
 '-h[Print help information]' \
 '--help[Print help information]' \
 && ret=0
@@ -266,6 +389,7 @@ _arguments "${_arguments_options[@]}" \
 ;;
 (diff)
 _arguments "${_arguments_options[@]}" \
+'--exact[Compare contents of equal-sized files]' \
 '--default[Diff against the built-in defaults]' \
 '-h[Print help information]' \
 '--help[Print help information]' \
@@ -289,8 +413,9 @@ _arguments "${_arguments_options[@]}" \
 ;;
 (upgrade)
 _arguments "${_arguments_options[@]}" \
-'-v+[Upgrade to a specific release tag (defaults to the latest release)]: : ' \
-'--version=[Upgrade to a specific release tag (defaults to the latest release)]: : ' \
+'(-v --version)--channel=[Choose a channel (defaults to the running build'\''s channel)]: :(stable preview)' \
+'-v+[Install an exact release tag instead of selecting a channel]: : ' \
+'--version=[Install an exact release tag instead of selecting a channel]: : ' \
 '--path=[Install location for the lla binary (defaults to the current executable path)]: : ' \
 '-h[Print help information]' \
 '--help[Print help information]' \
@@ -438,33 +563,41 @@ _arguments "${_arguments_options[@]}" \
 ;;
 (*)
 _arguments "${_arguments_options[@]}" \
-'--search=[Search file contents with ripgrep for the given pattern]: : ' \
+'--since=[Compare changes against a Git reference]: : ' \
+'*--where=[Filter by a plugin field, e.g. '\''change_risk_score >= 70'\'']:EXPR: ' \
+'(-F --fuzzy --dirs --contents)--search=[Search file contents with ripgrep for the given pattern]: : ' \
 '--search-context=[Number of context lines to show before and after matches (default: 2)]: : ' \
 '-d+[Set the depth for tree listing (default from config)]: : ' \
 '--depth=[Set the depth for tree listing (default from config)]: : ' \
 '--hyperlink=[Emit OSC 8 file hyperlinks (always, auto, never)]:WHEN:(always auto automatic never)' \
 '--color=[Control ANSI colors. Use always for pipes and previews]:WHEN:(auto always never)' \
-'-s+[Sort files by name, size, or date]: :(name size date)' \
-'--sort=[Sort files by name, size, or date]: :(name size date)' \
+'-s+[Sort files by name, size, date or a sortable plugin field]: : ' \
+'--sort=[Sort files by name, size, date or a sortable plugin field]: : ' \
 '-f+[Filter files by name or extension]: : ' \
 '--filter=[Filter files by name or extension]: : ' \
 '*--preset=[Apply a named filter preset defined in your config]: : ' \
 '--size=[Filter by file size (e.g., '\''>10M'\'', '\''5K..2G'\'')]: : ' \
 '--modified=[Filter by modified time (e.g., '\''<7d'\'', '\''2023-01-01..2023-12-31'\'')]: : ' \
 '--created=[Filter by creation time using the same syntax as --modified]: : ' \
-'*--refine=[Refine a previous listing (or cache) without re-walking the filesystem using additional filters]: : ' \
-'*--enable-plugin=[Enable specific plugins]: : ' \
-'*--search-pipe=[After --search finishes, run plugin action(s) on matching files (syntax: plugin:action\[:arg...\])]: : ' \
-'*--disable-plugin=[Disable specific plugins]: : ' \
+'*--refine=[Apply an additional filter to this listing]: : ' \
+'*--enable-plugin=[Enable a plugin for this invocation (repeatable)]: : ' \
+'(--json --ndjson --csv --print0)*--search-pipe=[After --search finishes, run plugin action(s) on matching files (syntax: plugin:action\[:arg...\])]: : ' \
+'*--disable-plugin=[Disable a plugin for this invocation (repeatable)]: : ' \
 '--plugins-dir=[Specify the plugins directory]: : ' \
 '--permission-format=[Format for displaying permissions (symbolic, octal, binary, verbose, compact)]: :(symbolic octal binary verbose compact)' \
-'--date-format=[Format absolute dates in long format using chrono strftime syntax (e.g., '\''%Y-%m-%d %H:%M'\'')]: : ' \
+'--date-format=[Format absolute dates in long format using strftime syntax (e.g., '\''%Y-%m-%d %H:%M'\'')]: : ' \
 '-h[Print help information]' \
 '--help[Print help information]' \
 '-V[Print version information]' \
 '--version[Print version information]' \
 '--license[Print the MIT license]' \
-'--json[Output a single JSON array]' \
+'--changed[Select Git changes, including untracked files]' \
+'(--changed --search -F --fuzzy --dirs --contents --watch --json --ndjson --csv --print0)--explore[Browse folders, preview and manage files interactively]' \
+'(--search --search-pipe -F --fuzzy --dirs --contents --csv --json --print0)--watch[Refresh listings on changes, or stream --ndjson events]' \
+'--strict[Fail on incomplete traversal, including safety limits]' \
+'(--search)--print0[Write selected paths separated by NUL]' \
+'--builtin[Use a built-in command instead of a shortcut]' \
+'--json[List as one JSON array. With --search, stream ripgrep events]' \
 '--ndjson[Output newline-delimited JSON (one object per line)]' \
 '--csv[Output CSV with header row]' \
 '--pretty[Pretty print JSON (only applies to --json)]' \
@@ -550,6 +683,9 @@ _lla_commands() {
 'diff:Compare two directories or a directory against a git reference' \
 'jump:Jump to a bookmarked or recent directory' \
 'scan:See what is filling your disk and clean it up' \
+'snapshot:Save or compare directory inventories outside Git' \
+'project:Summarize dependencies, toolchains, Git and storage' \
+'doctor:Inspect setup and dependencies without changing settings' \
 'install:Install a plugin' \
 'plugin:Run actions or inspect Plugin Platform v3 packages' \
 'list-plugins:List all available plugins' \
@@ -557,7 +693,7 @@ _lla_commands() {
 'init:Initialize the configuration file' \
 'config:View or modify configuration' \
 'update:Update installed plugins' \
-'upgrade:Upgrade the lla CLI to the latest (or specified) release' \
+'upgrade:Upgrade lla or switch between stable and preview releases' \
 'clean:This command will clean up invalid plugins' \
 'shortcut:Manage command shortcuts' \
 'completion:Generate shell completion scripts' \
@@ -606,10 +742,30 @@ _lla__diff_commands() {
     local commands; commands=()
     _describe -t commands 'lla diff commands' commands "$@"
 }
+(( $+functions[_lla__snapshot__diff_commands] )) ||
+_lla__snapshot__diff_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla snapshot diff commands' commands "$@"
+}
+(( $+functions[_lla__doctor_commands] )) ||
+_lla__doctor_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla doctor commands' commands "$@"
+}
+(( $+functions[_lla__plugin__doctor_commands] )) ||
+_lla__plugin__doctor_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla plugin doctor commands' commands "$@"
+}
 (( $+functions[_lla__shortcut__export_commands] )) ||
 _lla__shortcut__export_commands() {
     local commands; commands=()
     _describe -t commands 'lla shortcut export commands' commands "$@"
+}
+(( $+functions[_lla__plugin__fields_commands] )) ||
+_lla__plugin__fields_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla plugin fields commands' commands "$@"
 }
 (( $+functions[_lla__config__help_commands] )) ||
 _lla__config__help_commands() {
@@ -631,6 +787,11 @@ _lla__shortcut__help_commands() {
     local commands; commands=()
     _describe -t commands 'lla shortcut help commands' commands "$@"
 }
+(( $+functions[_lla__snapshot__help_commands] )) ||
+_lla__snapshot__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla snapshot help commands' commands "$@"
+}
 (( $+functions[_lla__theme__help_commands] )) ||
 _lla__theme__help_commands() {
     local commands; commands=()
@@ -640,6 +801,11 @@ _lla__theme__help_commands() {
 _lla__shortcut__import_commands() {
     local commands; commands=()
     _describe -t commands 'lla shortcut import commands' commands "$@"
+}
+(( $+functions[_lla__plugin__info_commands] )) ||
+_lla__plugin__info_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla plugin info commands' commands "$@"
 }
 (( $+functions[_lla__init_commands] )) ||
 _lla__init_commands() {
@@ -676,9 +842,20 @@ _lla__plugin__migrate_commands() {
     local commands; commands=()
     _describe -t commands 'lla plugin migrate commands' commands "$@"
 }
+(( $+functions[_lla__plugin__permissions_commands] )) ||
+_lla__plugin__permissions_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla plugin permissions commands' commands "$@"
+}
 (( $+functions[_lla__plugin_commands] )) ||
 _lla__plugin_commands() {
     local commands; commands=(
+'search:Search the bundled and installed plugin catalogs offline' \
+'fields:List typed plugin fields available for --sort and --where' \
+'doctor:Load plugins and check their runtime contracts' \
+'remove:Remove a managed plugin package and retain its data' \
+'info:Inspect an installed package without running plugin code' \
+'permissions:Show declared permissions without running plugin code' \
 'run:Run a typed plugin action' \
 'migrate:Migrate official v1/v2 plugins to API v3' \
 'help:Print this message or the help of the given subcommand(s)' \
@@ -690,10 +867,20 @@ _lla__theme__preview_commands() {
     local commands; commands=()
     _describe -t commands 'lla theme preview commands' commands "$@"
 }
+(( $+functions[_lla__project_commands] )) ||
+_lla__project_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla project commands' commands "$@"
+}
 (( $+functions[_lla__theme__pull_commands] )) ||
 _lla__theme__pull_commands() {
     local commands; commands=()
     _describe -t commands 'lla theme pull commands' commands "$@"
+}
+(( $+functions[_lla__plugin__remove_commands] )) ||
+_lla__plugin__remove_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla plugin remove commands' commands "$@"
 }
 (( $+functions[_lla__shortcut__remove_commands] )) ||
 _lla__shortcut__remove_commands() {
@@ -705,10 +892,20 @@ _lla__plugin__run_commands() {
     local commands; commands=()
     _describe -t commands 'lla plugin run commands' commands "$@"
 }
+(( $+functions[_lla__snapshot__save_commands] )) ||
+_lla__snapshot__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla snapshot save commands' commands "$@"
+}
 (( $+functions[_lla__scan_commands] )) ||
 _lla__scan_commands() {
     local commands; commands=()
     _describe -t commands 'lla scan commands' commands "$@"
+}
+(( $+functions[_lla__plugin__search_commands] )) ||
+_lla__plugin__search_commands() {
+    local commands; commands=()
+    _describe -t commands 'lla plugin search commands' commands "$@"
 }
 (( $+functions[_lla__shell-init_commands] )) ||
 _lla__shell-init_commands() {
@@ -732,6 +929,15 @@ _lla__shortcut_commands() {
 _lla__config__show-effective_commands() {
     local commands; commands=()
     _describe -t commands 'lla config show-effective commands' commands "$@"
+}
+(( $+functions[_lla__snapshot_commands] )) ||
+_lla__snapshot_commands() {
+    local commands; commands=(
+'save:Save metadata, optionally including content hashes' \
+'diff:Compare an inventory with a directory or another snapshot' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'lla snapshot commands' commands "$@"
 }
 (( $+functions[_lla__theme_commands] )) ||
 _lla__theme_commands() {

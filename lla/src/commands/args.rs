@@ -1,6 +1,7 @@
 use crate::config::{validate_long_date_format, Config, ShortcutCommand};
 use crate::error::{LlaError, Result};
 use crate::filter::{parse_size_range, parse_time_range, NumericRange, TimeRange};
+use crate::theme::report;
 use clap::{App, Arg, ArgGroup, ArgMatches, SubCommand, ValueHint};
 use clap_complete::Shell;
 use std::io::IsTerminal;
@@ -8,6 +9,14 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 pub struct Args {
+    pub changed: bool,
+    pub watch: bool,
+    pub explore: bool,
+    pub strict: bool,
+    pub print0: bool,
+    pub since: Option<String>,
+    pub where_filters: Vec<String>,
+    pub explicit_depth: Option<usize>,
     /// The path currently being listed. When several paths are given, the
     /// listing loop sets this to each entry of `directories` in turn.
     pub directory: String,
@@ -54,7 +63,6 @@ pub struct Args {
     pub dereference_symlinks: bool,
     pub show_symlink_target: bool,
     pub no_dotfiles: bool,
-    pub almost_all: bool,
     pub dotfiles_only: bool,
     pub respect_gitignore: bool,
     pub permission_format: String,
@@ -82,8 +90,11 @@ pub struct SearchPipelineSpec {
 }
 
 pub enum Command {
+    Project(String, bool),
+    Doctor(bool),
+    Snapshot(super::snapshot::Action),
     PrintLicense,
-    Install(InstallSource),
+    Install(InstallSource, InstallSelection),
     ListPlugins,
     Use,
     Diff(DiffCommand),
@@ -95,6 +106,9 @@ pub enum Command {
     PluginDoctor,
     PluginInfo(String),
     PluginPermissions(String),
+    PluginSearch(String),
+    PluginFields,
+    PluginRemove(String),
     Update(Option<String>),
     Clean,
     Shortcut(ShortcutAction),
@@ -134,9 +148,17 @@ pub enum InstallSource {
     LocalDir(String),
 }
 
+#[derive(Clone, Default)]
+pub enum InstallSelection {
+    #[default]
+    Interactive,
+    Named(Vec<String>),
+    All,
+}
+
 #[derive(Clone)]
 pub struct UpgradeCommand {
-    pub version: Option<String>,
+    pub release: crate::installer::ReleaseRequest,
     pub install_path: Option<PathBuf>,
 }
 
@@ -152,6 +174,7 @@ pub enum ShortcutAction {
 
 #[derive(Clone)]
 pub struct DiffCommand {
+    pub exact: bool,
     pub left: String,
     pub target: DiffTarget,
 }
@@ -164,6 +187,7 @@ pub enum DiffTarget {
 
 #[derive(Clone, Debug)]
 pub enum JumpAction {
+    Query(String),
     Prompt,
     Add(String),
     Remove(String),
@@ -209,7 +233,7 @@ impl Args {
                     .default_value("."),
             )
             .subcommand(
-                SubCommand::with_name("diff")
+                SubCommand::with_name("diff").arg(Arg::new("exact").long("exact").help("Compare contents of equal-sized files"))
                     .about("Compare two directories or a directory against a git reference")
                     .arg(
                         Arg::with_name("left")
@@ -236,7 +260,7 @@ impl Args {
                     ),
             )
             .subcommand(
-                SubCommand::with_name("jump")
+                SubCommand::with_name("jump").arg(Arg::new("query").index(1).help("Filter bookmarks and history").conflicts_with_all(&["setup","list","add","remove","clear-history"]))
                     .about("Jump to a bookmarked or recent directory")
                     .arg(
                         Arg::with_name("add")
@@ -273,55 +297,24 @@ impl Args {
                             .help("Override shell detection for setup (bash|zsh|fish)"),
                     ),
             )
-            .subcommand(
-                SubCommand::with_name("scan")
-                    .about("See what is filling your disk and clean it up")
-                    .long_about(
-                        "Scans your home folder (or PATH) and groups what it finds into apps, \
-                        developer files, caches, downloads and so on, marking what is safe to \
-                        remove. In a terminal it opens an interactive view where you can browse, \
-                        mark and move things to the trash. When piped, or with --report or --json, \
-                        it prints a summary instead.",
-                    )
-                    .arg(
-                        Arg::with_name("path")
-                            .help("Folder to scan instead of your home folder")
-                            .index(1),
-                    )
-                    .arg(
-                        Arg::with_name("report")
-                            .long("report")
-                            .help("Print a summary instead of opening the interactive view"),
-                    )
-                    .arg(
-                        Arg::with_name("json")
-                            .long("json")
-                            .conflicts_with("report")
-                            .help("Print the results as JSON"),
-                    )
-                    .arg(
-                        Arg::with_name("top")
-                            .long("top")
-                            .takes_value(true)
-                            .value_name("N")
-                            .validator(|value| {
-                                value
-                                    .parse::<usize>()
-                                    .map(|_| ())
-                                    .map_err(|_| format!("'{value}' is not a number"))
-                            })
-                            .help("How many items to list per section in the summary (default: 10)"),
-                    )
-                    .arg(
-                        Arg::with_name("no-duplicates")
-                            .long("no-duplicates")
-                            .help("Skip looking for duplicate files after the scan"),
-                    ),
-            )
+            .subcommand(crate::scan::command())
+            .subcommand(super::snapshot::command())
+            .subcommand(SubCommand::with_name("project").about("Summarize dependencies, toolchains, Git and storage")
+             .arg(Arg::new("path").default_value(".")).arg(Arg::new("json").long("json").help("Show project data as JSON")))
+            .subcommand(SubCommand::with_name("doctor").about("Inspect setup and dependencies without changing settings")
+             .arg(Arg::new("json").long("json").help("Print diagnostic records as JSON")))
+            .arg(Arg::new("changed").long("changed").help("Select Git changes, including untracked files"))
+            .arg(Arg::new("since").long("since").takes_value(true).requires("changed").help("Compare changes against a Git reference"))
+            .arg(Arg::new("explore").long("explore").conflicts_with_all(&["changed","search","fuzzy","fuzzy-dirs","fuzzy-contents","watch","machine_output"]).help("Browse folders, preview and manage files interactively"))
+            .arg(Arg::new("watch").long("watch").conflicts_with_all(&["search","search-pipe","fuzzy","fuzzy-dirs","fuzzy-contents","csv","json","print0"]).help("Refresh listings on changes, or stream --ndjson events"))
+            .arg(Arg::new("strict").long("strict").help("Fail on incomplete traversal, including safety limits"))
+            .arg(Arg::new("print0").long("print0").conflicts_with("search").help("Write selected paths separated by NUL"))
+            .arg(Arg::new("where").long("where").value_name("EXPR").takes_value(true).multiple_occurrences(true).help("Filter by a plugin field, e.g. 'change_risk_score >= 70'"))
+            .arg(Arg::new("builtin").long("builtin").help("Use a built-in command instead of a shortcut"))
             .arg(
                 Arg::with_name("json")
                     .long("json")
-                    .help("Output a single JSON array"),
+                    .help("List as one JSON array. With --search, stream ripgrep events"),
             )
             .arg(
                 Arg::with_name("ndjson")
@@ -340,12 +333,12 @@ impl Args {
             )
             .group(
                 ArgGroup::new("machine_output")
-                    .args(&["json", "ndjson", "csv"]) // mutually exclusive
+                    .args(&["json", "ndjson", "csv","print0"]) // mutually exclusive
                     .multiple(false),
             )
             .arg(
                 Arg::with_name("search")
-                    .long("search")
+                    .long("search").allow_hyphen_values(true).conflicts_with_all(&["fuzzy","fuzzy-dirs","fuzzy-contents"])
                     .takes_value(true)
                     .help("Search file contents with ripgrep for the given pattern"),
             )
@@ -472,9 +465,9 @@ impl Args {
                 Arg::with_name("sort")
                     .short('s')
                     .long("sort")
-                    .help("Sort files by name, size, or date")
+                    .help("Sort files by name, size, date or a sortable plugin field")
                     .takes_value(true)
-                    .possible_values(["name", "size", "date"])
+
                     .default_value(&config.default_sort),
             )
             .arg(
@@ -527,7 +520,7 @@ impl Args {
                 Arg::with_name("preset")
                     .long("preset")
                     .takes_value(true)
-                    .multiple(true)
+                    .multiple_occurrences(true)
                     .help("Apply a named filter preset defined in your config"),
             )
             .arg(
@@ -564,29 +557,29 @@ impl Args {
                 Arg::with_name("refine")
                     .long("refine")
                     .takes_value(true)
-                    .multiple(true)
-                    .help("Refine a previous listing (or cache) without re-walking the filesystem using additional filters"),
+                    .multiple_occurrences(true)
+                    .help("Apply an additional filter to this listing"),
             )
             .arg(
                 Arg::with_name("enable-plugin")
                     .long("enable-plugin")
                     .takes_value(true)
-                    .multiple(true)
-                    .help("Enable specific plugins"),
+                    .multiple_occurrences(true)
+                    .help("Enable a plugin for this invocation (repeatable)"),
             )
             .arg(
                 Arg::with_name("search-pipe")
-                    .long("search-pipe")
+                    .long("search-pipe").requires("search").conflicts_with("machine_output")
                     .takes_value(true)
-                    .multiple(true)
+                    .multiple_occurrences(true)
                     .help("After --search finishes, run plugin action(s) on matching files (syntax: plugin:action[:arg...])"),
             )
             .arg(
                 Arg::with_name("disable-plugin")
                     .long("disable-plugin")
                     .takes_value(true)
-                    .multiple(true)
-                    .help("Disable specific plugins"),
+                    .multiple_occurrences(true)
+                    .help("Disable a plugin for this invocation (repeatable)"),
             )
             .arg(
                 Arg::with_name("plugins-dir")
@@ -723,7 +716,7 @@ impl Args {
                 Arg::with_name("date-format")
                     .long("date-format")
                     .takes_value(true)
-                    .help("Format absolute dates in long format using chrono strftime syntax (e.g., '%Y-%m-%d %H:%M')"),
+                    .help("Format absolute dates in long format using strftime syntax (e.g., '%Y-%m-%d %H:%M')"),
             )
             .arg(
                 Arg::with_name("inode")
@@ -765,9 +758,22 @@ impl Args {
                 SubCommand::with_name("install")
                     .about("Install a plugin")
                     .arg(
+                        Arg::with_name("names")
+                            .value_name("plugin")
+                            .index(1)
+                            .multiple_values(true)
+                            .help("Install only the named plugins"),
+                    )
+                    .arg(
+                        Arg::with_name("all")
+                            .long("all")
+                            .conflicts_with("names")
+                            .help("Explicitly install every plugin in the selected source"),
+                    )
+                    .arg(
                         Arg::with_name("prebuilt")
                             .long("prebuilt")
-                            .help("Install plugins from the latest prebuilt release (default)"),
+                            .help("Install prebuilt plugins for this release channel (default)"),
                     )
                     .arg(
                         Arg::with_name("git")
@@ -790,6 +796,34 @@ impl Args {
             .subcommand(
                 SubCommand::with_name("plugin")
                     .about("Run actions or inspect Plugin Platform v3 packages")
+                    .subcommand(
+                        SubCommand::with_name("search")
+                            .about("Search the bundled and installed plugin catalogs offline")
+                            .arg(Arg::with_name("term").index(1)),
+                    )
+                    .subcommand(
+                        SubCommand::with_name("fields")
+                            .about("List typed plugin fields available for --sort and --where"),
+                    )
+                    .subcommand(
+                        SubCommand::with_name("doctor")
+                            .about("Load plugins and check their runtime contracts"),
+                    )
+                    .subcommand(
+                        SubCommand::with_name("remove")
+                            .about("Remove a managed plugin package and retain its data")
+                            .arg(Arg::with_name("plugin").required(true).index(1)),
+                    )
+                    .subcommand(
+                        SubCommand::with_name("info")
+                            .about("Inspect an installed package without running plugin code")
+                            .arg(Arg::with_name("plugin").required(true).index(1)),
+                    )
+                    .subcommand(
+                        SubCommand::with_name("permissions")
+                            .about("Show declared permissions without running plugin code")
+                            .arg(Arg::with_name("plugin").required(true).index(1)),
+                    )
                     .subcommand(
                         SubCommand::with_name("run")
                             .about("Run a typed plugin action")
@@ -817,7 +851,7 @@ impl Args {
                                 Arg::with_name("prebuilt")
                                     .long("prebuilt")
                                     .required(true)
-                                    .help("Use the official 0.6.0 prebuilt plugin bundle"),
+                                    .help("Use the official prebuilt plugin bundle"),
                             ),
                     )
                     .arg(
@@ -886,7 +920,7 @@ impl Args {
                             .about("Show the merged config (global + nearest .lla.toml)"),
                     )
                     .subcommand(
-                        SubCommand::with_name("diff")
+                        SubCommand::with_name("diff").arg(Arg::new("exact").long("exact").help("Compare contents of equal-sized files"))
                             .about("Compare config overrides against defaults")
                             .arg(
                                 Arg::with_name("default")
@@ -907,13 +941,21 @@ impl Args {
             )
             .subcommand(
                 SubCommand::with_name("upgrade")
-                    .about("Upgrade the lla CLI to the latest (or specified) release")
+                    .about("Upgrade lla or switch between stable and preview releases")
+                    .arg(
+                        Arg::with_name("channel")
+                            .long("channel")
+                            .takes_value(true)
+                            .possible_values(["stable", "preview"])
+                            .conflicts_with("version")
+                            .help("Choose a channel (defaults to the running build's channel)"),
+                    )
                     .arg(
                         Arg::with_name("version")
                             .long("version")
                             .short('v')
                             .takes_value(true)
-                            .help("Upgrade to a specific release tag (defaults to the latest release)"),
+                            .help("Install an exact release tag instead of selecting a channel"),
                     )
                     .arg(
                         Arg::with_name("path")
@@ -1067,9 +1109,25 @@ impl Args {
         let args: Vec<String> = std::env::args().collect();
         if args.len() > 1 {
             let potential_shortcut = &args[1];
-            if config.get_shortcut(potential_shortcut).is_some() {
+            if potential_shortcut != "--builtin"
+                && config.get_shortcut(potential_shortcut).is_some()
+            {
                 warn_if_shadowing_path(potential_shortcut, "shortcut");
+                if Self::build_cli(config)
+                    .get_subcommands()
+                    .any(|c| c.get_name() == potential_shortcut)
+                {
+                    eprintln!("{} shortcut {potential_shortcut} shadows a command. Use lla --builtin {potential_shortcut} to reach it.", report::warning("note:"));
+                }
                 return Ok(Self {
+                    changed: false,
+                    watch: false,
+                    explore: false,
+                    strict: false,
+                    print0: false,
+                    since: None,
+                    where_filters: vec![],
+                    explicit_depth: None,
                     directory: ".".to_string(),
                     directories: vec![".".to_string()],
                     depth: config.default_depth,
@@ -1112,7 +1170,6 @@ impl Args {
                     dereference_symlinks: false,
                     show_symlink_target: true,
                     no_dotfiles: config.filter.no_dotfiles,
-                    almost_all: false,
                     dotfiles_only: false,
                     respect_gitignore: config.filter.respect_gitignore,
                     permission_format: config.permission_format.clone(),
@@ -1152,7 +1209,12 @@ impl Args {
             }
         }
 
-        let matches = Self::build_cli(config).get_matches();
+        // Clap finishes help and usage errors before a normal Args exists.
+        // Keep its generated layout, flags, exit codes and destination stream.
+        let matches = Self::build_cli(config)
+            .color(clap::ColorChoice::Never)
+            .try_get_matches()
+            .unwrap_or_else(|error| report::cli_exit(error, &args, &config.theme));
         if let Some(name) = matches.subcommand_name() {
             if args.get(1).map(String::as_str) == Some(name) {
                 warn_if_shadowing_path(name, "command");
@@ -1166,7 +1228,16 @@ impl Args {
     }
 
     fn from_matches(matches: &ArgMatches, config: &Config) -> Result<Self> {
-        let command = if matches.is_present("license") {
+        let command = if let Some(sub) = matches.subcommand_matches("doctor") {
+            Some(Command::Doctor(sub.is_present("json")))
+        } else if let Some(sub) = matches.subcommand_matches("project") {
+            Some(Command::Project(
+                sub.value_of("path").unwrap_or(".").into(),
+                sub.is_present("json"),
+            ))
+        } else if let Some(sub) = matches.subcommand_matches("snapshot") {
+            Some(Command::Snapshot(super::snapshot::parse(sub)?))
+        } else if matches.is_present("license") {
             Some(Command::PrintLicense)
         } else if let Some(completion_matches) = matches.subcommand_matches("completion") {
             let shell = match completion_matches.value_of("shell").unwrap() {
@@ -1259,6 +1330,7 @@ impl Args {
                     .unwrap_or("HEAD")
                     .to_string();
                 Some(Command::Diff(DiffCommand {
+                    exact: diff_matches.is_present("exact"),
                     left,
                     target: DiffTarget::Git { reference },
                 }))
@@ -1269,24 +1341,27 @@ impl Args {
                     )
                 })?;
                 Some(Command::Diff(DiffCommand {
+                    exact: diff_matches.is_present("exact"),
                     left,
                     target: DiffTarget::Directory(right.to_string()),
                 }))
             }
         } else if let Some(install_matches) = matches.subcommand_matches("install") {
-            if install_matches.is_present("prebuilt") {
-                Some(Command::Install(InstallSource::Prebuilt))
-            } else if let Some(github_url) = install_matches.value_of("git") {
-                Some(Command::Install(InstallSource::GitHub(
-                    github_url.to_string(),
-                )))
+            let source = if let Some(github_url) = install_matches.value_of("git") {
+                InstallSource::GitHub(github_url.to_string())
             } else if let Some(local_dir) = install_matches.value_of("dir") {
-                Some(Command::Install(InstallSource::LocalDir(
-                    local_dir.to_string(),
-                )))
+                InstallSource::LocalDir(local_dir.to_string())
             } else {
-                Some(Command::Install(InstallSource::Prebuilt))
-            }
+                InstallSource::Prebuilt
+            };
+            let selection = if let Some(names) = install_matches.values_of("names") {
+                InstallSelection::Named(names.map(String::from).collect())
+            } else if install_matches.is_present("all") {
+                InstallSelection::All
+            } else {
+                InstallSelection::Interactive
+            };
+            Some(Command::Install(source, selection))
         } else if matches.subcommand_matches("list-plugins").is_some() {
             Some(Command::ListPlugins)
         } else if matches.subcommand_matches("use").is_some() {
@@ -1313,14 +1388,14 @@ impl Args {
                 Some(Command::Config(Some(ConfigAction::View)))
             }
         } else if let Some(upgrade_matches) = matches.subcommand_matches("upgrade") {
-            let version = upgrade_matches
-                .value_of("version")
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(String::from);
+            let release = crate::installer::ReleaseRequest::upgrade(
+                upgrade_matches.value_of("channel"),
+                upgrade_matches.value_of("version"),
+                env!("CARGO_PKG_VERSION"),
+            )?;
             let install_path = upgrade_matches.value_of("path").map(PathBuf::from);
             Some(Command::Upgrade(UpgradeCommand {
-                version,
+                release,
                 install_path,
             }))
         } else if let Some(plugin_matches) = matches.subcommand_matches("plugin") {
@@ -1333,6 +1408,24 @@ impl Args {
                     .map(|values| values.map(String::from).collect())
                     .unwrap_or_default();
                 Some(Command::PluginRun(plugin, action, output, arguments))
+            } else if let Some(search) = plugin_matches.subcommand_matches("search") {
+                Some(Command::PluginSearch(
+                    search.value_of("term").unwrap_or("").into(),
+                ))
+            } else if plugin_matches.subcommand_matches("fields").is_some() {
+                Some(Command::PluginFields)
+            } else if plugin_matches.subcommand_matches("doctor").is_some() {
+                Some(Command::PluginDoctor)
+            } else if let Some(remove) = plugin_matches.subcommand_matches("remove") {
+                Some(Command::PluginRemove(
+                    remove.value_of("plugin").unwrap().into(),
+                ))
+            } else if let Some(info) = plugin_matches.subcommand_matches("info") {
+                Some(Command::PluginInfo(info.value_of("plugin").unwrap().into()))
+            } else if let Some(permissions) = plugin_matches.subcommand_matches("permissions") {
+                Some(Command::PluginPermissions(
+                    permissions.value_of("plugin").unwrap().into(),
+                ))
             } else if plugin_matches.subcommand_matches("migrate").is_some() {
                 Some(Command::PluginMigratePrebuilt)
             } else {
@@ -1390,7 +1483,9 @@ impl Args {
                 }
             }
         } else if let Some(jump_matches) = matches.subcommand_matches("jump") {
-            let action = if let Some(path) = jump_matches.value_of("add") {
+            let action = if let Some(q) = jump_matches.value_of("query") {
+                JumpAction::Query(q.into())
+            } else if let Some(path) = jump_matches.value_of("add") {
                 JumpAction::Add(path.to_string())
             } else if let Some(path) = jump_matches.value_of("remove") {
                 JumpAction::Remove(path.to_string())
@@ -1405,16 +1500,9 @@ impl Args {
             };
             Some(Command::Jump(action))
         } else if let Some(scan_matches) = matches.subcommand_matches("scan") {
-            Some(Command::Scan(crate::scan::ScanOptions {
-                path: scan_matches.value_of("path").map(String::from),
-                json: scan_matches.is_present("json"),
-                report: scan_matches.is_present("report"),
-                top: scan_matches
-                    .value_of("top")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0),
-                duplicates: !scan_matches.is_present("no-duplicates"),
-            }))
+            Some(Command::Scan(crate::scan::ScanOptions::parse(
+                scan_matches,
+            )?))
         } else {
             matches.subcommand_matches("update").map(|update_matches| {
                 Command::Update(update_matches.value_of("name").map(String::from))
@@ -1429,6 +1517,7 @@ impl Args {
             || matches.is_present("mounts");
 
         let has_view_format_flag = matches.is_present("long")
+            || matches.is_present("explore")
             || matches.is_present("tree")
             || matches.is_present("table")
             || matches.is_present("grid")
@@ -1480,7 +1569,8 @@ impl Args {
             pattern_filters.push(cli_filter.to_string());
         }
 
-        let filter = combine_pattern_filters(&pattern_filters);
+        let filter = pattern_filters.pop();
+        preset_refinements.extend(pattern_filters);
         let refine_filters = {
             let mut refinements = preset_refinements;
             if let Some(values) = matches.values_of("refine") {
@@ -1523,7 +1613,51 @@ impl Args {
             .filter(|values: &Vec<String>| !values.is_empty())
             .unwrap_or_else(|| vec![".".to_string()]);
 
+        let explicit_depth = matches
+            .value_of("depth")
+            .map(|v| {
+                v.parse::<usize>()
+                    .map_err(|_| LlaError::Parse("Depth must be a number".into()))
+            })
+            .transpose()?;
+        if matches.is_present("search")
+            && (matches.is_present("tree")
+                || matches.is_present("recursive")
+                || matches.is_present("git"))
+        {
+            return Err(LlaError::Parse("Content search has its own view. Try lla --changed --search TODO or lla --changed -t".into()));
+        }
+        if directories.len() > 1
+            && ["explore", "fuzzy", "fuzzy-dirs", "fuzzy-contents", "watch"]
+                .iter()
+                .any(|n| matches.is_present(n))
+        {
+            return Err(LlaError::Parse(
+                "Interactive and watch views need one root. Try lla --watch src".into(),
+            ));
+        }
+        if matches.is_present("watch")
+            && !matches.is_present("ndjson")
+            && !std::io::stdout().is_terminal()
+        {
+            return Err(LlaError::Parse(
+                "Use lla --watch --ndjson when piping events".into(),
+            ));
+        }
         Ok(Args {
+            changed: matches.is_present("changed"),
+            since: matches.value_of("since").map(String::from),
+            explicit_depth,
+            watch: matches.is_present("watch"),
+            strict: matches.is_present("strict"),
+            print0: matches.is_present("print0"),
+            explore: matches.is_present("explore"),
+            where_filters: matches
+                .values_of("where")
+                .into_iter()
+                .flatten()
+                .map(String::from)
+                .collect(),
             directory: directories[0].clone(),
             directories,
             depth: matches
@@ -1546,7 +1680,8 @@ impl Args {
                 || (!has_format_flag && config.default_format == "timeline"),
             git_format: matches.is_present("git")
                 || (!has_format_flag && config.default_format == "git"),
-            fuzzy_format: matches.is_present("fuzzy")
+            fuzzy_format: matches.is_present("explore")
+                || matches.is_present("fuzzy")
                 || matches.is_present("fuzzy-dirs")
                 || matches.is_present("fuzzy-contents"),
             fuzzy_mode: if matches.is_present("fuzzy-dirs") {
@@ -1637,14 +1772,13 @@ impl Args {
             no_dotfiles: (matches.is_present("no-dotfiles") || config.filter.no_dotfiles)
                 && !matches.is_present("all")
                 && !matches.is_present("almost-all"),
-            almost_all: matches.is_present("almost-all"),
             dotfiles_only: matches.is_present("dotfiles-only"),
             respect_gitignore: if matches.is_present("respect-gitignore") {
                 true
             } else if matches.is_present("no-gitignore") {
                 false
             } else {
-                config.filter.respect_gitignore
+                config.filter.respect_gitignore || matches.is_present("search")
             },
             permission_format: matches
                 .value_of("permission-format")
@@ -1714,7 +1848,8 @@ impl Args {
 fn warn_if_shadowing_path(name: &str, kind: &str) {
     if std::path::Path::new(name).symlink_metadata().is_ok() && std::io::stderr().is_terminal() {
         eprintln!(
-            "note: running the `{name}` {kind}; to list the path instead, run `lla ./{name}`"
+            "{} running the `{name}` {kind}. To list the path, run `lla ./{name}`",
+            report::warning("note:")
         );
     }
 }
@@ -1738,21 +1873,6 @@ fn configured_column(config: &Config, names: &[&str]) -> bool {
         .iter()
         .chain(config.formatters.table.columns.iter())
         .any(|column| names.iter().any(|name| column.eq_ignore_ascii_case(name)))
-}
-
-fn combine_pattern_filters(filters: &[String]) -> Option<String> {
-    if filters.is_empty() {
-        None
-    } else if filters.len() == 1 {
-        Some(filters[0].clone())
-    } else {
-        let joined = filters
-            .iter()
-            .map(|f| format!("({})", f))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        Some(joined)
-    }
 }
 
 fn parse_search_pipeline_spec(value: &str) -> Result<SearchPipelineSpec> {
@@ -1790,6 +1910,37 @@ fn parse_search_pipeline_spec(value: &str) -> Result<SearchPipelineSpec> {
 #[cfg(test)]
 mod rich_metadata_tests {
     use super::*;
+
+    #[test]
+    fn upgrade_channel_options_are_exclusive_and_keep_the_destination() {
+        use crate::installer::ReleaseRequest;
+
+        let config = Config::default();
+        for args in [
+            vec!["lla", "upgrade", "--channel", "nightly"],
+            vec![
+                "lla",
+                "upgrade",
+                "--channel",
+                "stable",
+                "--version",
+                "0.9.3",
+            ],
+            vec!["lla", "upgrade", "-v", "0.9.3", "--channel", "preview"],
+        ] {
+            assert!(Args::build_cli(&config).try_get_matches_from(args).is_err());
+        }
+        let matches = Args::build_cli(&config)
+            .try_get_matches_from(["lla", "upgrade", "--channel=preview", "--path", "my lla"])
+            .unwrap();
+        let Some(Command::Upgrade(options)) =
+            Args::from_matches(&matches, &config).unwrap().command
+        else {
+            panic!("Expected upgrade");
+        };
+        assert_eq!(options.release, ReleaseRequest::Preview);
+        assert_eq!(options.install_path, Some(PathBuf::from("my lla")));
+    }
 
     #[test]
     fn metadata_flags_select_long_view_and_hyperlink_mode() {

@@ -1,13 +1,34 @@
+<#
+.SYNOPSIS
+Install the latest stable lla for Windows, an opt-in preview, or an exact version.
+.PARAMETER Channel
+Use stable (default) or preview. The preview must be newer than the last stable
+version in the 100 most recent GitHub releases.
+.PARAMETER Version
+Pin an exact release tag with or without the v prefix. Omit -Channel when pinning.
+.EXAMPLE
+.\install.ps1 -Channel preview
+.EXAMPLE
+.\install.ps1 -Channel stable
+#>
 [CmdletBinding()]
 param(
     [string]$Version,
     [string]$InstallDir = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\lla'),
-    [switch]$NoPathUpdate
+    [switch]$NoPathUpdate,
+    [ValidateSet('stable', 'preview')][string]$Channel = 'stable'
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $LlaRepository = 'chaqchase/lla'
+
+if ($PSBoundParameters.ContainsKey('Version') -and $PSBoundParameters.ContainsKey('Channel')) {
+    throw 'Use either -Version or -Channel.'
+}
+if ($PSBoundParameters.ContainsKey('Version') -and [string]::IsNullOrWhiteSpace($Version)) {
+    throw 'Version must not be empty.'
+}
 
 function Resolve-LlaArchitecture {
     param(
@@ -41,6 +62,50 @@ function Normalize-LlaVersion {
         return $trimmed
     }
     return "v$trimmed"
+}
+
+function Get-LlaChannelTag {
+    param([Parameter(Mandatory = $true)][ValidateSet('stable', 'preview')][string]$Name)
+
+    $api = "https://api.github.com/repos/$LlaRepository/releases"
+    $number = '(0|[1-9][0-9]*)'
+    $core = "v$number\.$number\.$number"
+    if ($Name -eq 'stable') {
+        $latest = Invoke-RestMethod "$api/latest"
+        if ($latest.draft -isnot [bool] -or $latest.draft -or
+            $latest.prerelease -isnot [bool] -or $latest.prerelease -or
+            $latest.tag_name -isnot [string] -or $latest.tag_name -cnotmatch "\A$core\z") {
+            throw 'No valid published stable release was found.'
+        }
+        return $latest.tag_name
+    }
+
+    $releases = Invoke-RestMethod "${api}?per_page=100"
+    $candidates = foreach ($release in ($releases | Select-Object -First 100)) {
+        if ($release.draft -isnot [bool] -or $release.draft -or
+            $release.prerelease -isnot [bool] -or $release.tag_name -isnot [string]) {
+            continue
+        }
+        $match = [Regex]::Match($release.tag_name, "\A$core(?:-preview\.([1-9][0-9]*))?\z")
+        if (-not $match.Success -or $match.Groups[4].Success -ne $release.prerelease) {
+            continue
+        }
+        [PSCustomObject]@{
+            Tag = $release.tag_name
+            Major = [bigint]$match.Groups[1].Value
+            Minor = [bigint]$match.Groups[2].Value
+            Patch = [bigint]$match.Groups[3].Value
+            Stable = -not $release.prerelease
+            Sequence = if ($release.prerelease) { [bigint]$match.Groups[4].Value } else { 0 }
+        }
+    }
+
+    # A stable tag wins against every preview with the same core version.
+    $winner = $candidates | Sort-Object Major, Minor, Patch, Stable, Sequence -Descending | Select-Object -First 1
+    if ($null -eq $winner -or $winner.Stable) {
+        throw 'No current preview was found in the latest 100 releases. Use -Channel stable.'
+    }
+    return $winner.Tag
 }
 
 function Get-LlaChecksum {
@@ -94,8 +159,8 @@ function Add-LlaToUserPath {
 function Invoke-LlaInstall {
     $architecture = Resolve-LlaArchitecture
     $releaseTag = if ([string]::IsNullOrWhiteSpace($Version)) {
-        Write-Host 'Fetching the latest lla release...'
-        (Invoke-RestMethod "https://api.github.com/repos/$LlaRepository/releases/latest").tag_name
+        Write-Host "Fetching the latest lla $Channel release..."
+        Get-LlaChannelTag $Channel
     } else {
         Normalize-LlaVersion $Version
     }

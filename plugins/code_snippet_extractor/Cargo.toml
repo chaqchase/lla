@@ -1,6 +1,6 @@
 [package]
 name = "code_snippet_extractor"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 description = "Extract and manage code snippets with tagging support"
 
@@ -14,7 +14,7 @@ dirs = "5.0"
 ring = "0.17"
 base64 = "0.21"
 uuid = { version = "1.4", features = ["v4"] }
-chrono = "0.4"
+jiff.workspace = true
 syntect = "5.1"
 lazy_static = "1.4"
 parking_lot = "0.12"

@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::theme::palette::{self, Tone};
 use crate::utils::color::*;
 use crate::utils::fs_metadata;
-use crate::utils::icons::format_with_icon;
+use crate::utils::icons::format_with_icon_as;
 use colored::*;
 use crossbeam_channel::{bounded, never, select, unbounded, Receiver, Sender, TryRecvError};
 use crossterm::{
@@ -35,17 +35,27 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-const CHUNK_SIZE: usize = 1000;
+#[path = "explorer.rs"]
+mod explorer;
+
+pub(super) type Selection = Arc<dyn Fn(&Path, bool) -> bool + Send + Sync>;
+type Navigation = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+pub(super) type Patch = Arc<dyn Fn(&Path) -> (String, Option<u32>) + Send + Sync>;
+
+const CHUNK_SIZE: usize = 512;
+const SEARCH_CHUNK: usize = 8192;
+/// Rank a small page while a walk or a long query is still running.
+const LIVE_RESULTS: usize = 128;
 const MAX_RESULTS: usize = 2000;
 /// How many greedy matches per result get rescored with the optimal matcher.
 const RESCORE_FACTOR: usize = 4;
 /// Files searched between checks for a newer query in text mode.
 const TEXT_CHUNK: usize = 256;
 /// How often text search shows what it has found so far.
-const TEXT_PARTIAL_MS: u64 = 120;
+const TEXT_PARTIAL_MS: u64 = 32;
 const TEXT_MIN_CHARS: usize = 2;
 const POLL_INTERVAL_MS: u64 = 16;
-const BATCH_CHECK_MS: u64 = 100;
+const BATCH_CHECK_MS: u64 = 16;
 const SPINNER_INTERVAL_MS: u64 = 80;
 const STATUS_MESSAGE_TIMEOUT_MS: u64 = 2000;
 const PREVIEW_MIN_WIDTH: usize = 120;
@@ -238,23 +248,7 @@ fn editor_line_args(program: &str, path: &Path, line: u32) -> Vec<std::ffi::OsSt
 }
 
 fn rename_file(old_path: &Path, new_name: &str) -> std::io::Result<PathBuf> {
-    if new_name.contains('/') || new_name.contains(std::path::MAIN_SEPARATOR) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "name must not contain a path separator",
-        ));
-    }
-    let parent = old_path.parent().unwrap_or(Path::new("."));
-    let new_path = parent.join(new_name);
-    // `fs::rename` silently replaces an existing file on Unix.
-    if new_path.symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", new_path.display()),
-        ));
-    }
-    std::fs::rename(old_path, &new_path)?;
-    Ok(new_path)
+    lla_plugin_utils::transfer::rename_entry(old_path, new_name)
 }
 
 /// Where the interactive UI is drawn. Using the controlling terminal rather
@@ -280,7 +274,7 @@ enum IgnoreRule {
     Regex(regex::Regex),
 }
 
-struct IgnoreRules(Vec<IgnoreRule>);
+struct IgnoreRules(Vec<IgnoreRule>, Option<Selection>);
 
 impl IgnoreRules {
     fn new(patterns: &[String]) -> Self {
@@ -300,7 +294,7 @@ impl IgnoreRules {
                 }
             })
             .collect();
-        Self(rules)
+        Self(rules, None)
     }
 
     fn matches(&self, rel: &str) -> bool {
@@ -342,6 +336,22 @@ struct FileEntry {
     folder: bool,
 }
 
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if !text.chars().any(char::is_control) {
+        return text.into_owned();
+    }
+    let mut escaped = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 impl FileEntry {
     fn folder(path: PathBuf, root: &Path) -> Self {
         Self {
@@ -352,10 +362,10 @@ impl FileEntry {
 
     fn new(path: PathBuf, root: &Path) -> Self {
         let rel_path = path.strip_prefix(root).unwrap_or(&path);
-        let rel = rel_path.to_string_lossy().into_owned();
+        let rel = display_path(rel_path);
         let name_len = rel_path
             .file_name()
-            .map(|name| name.to_string_lossy().len())
+            .map(|name| display_path(Path::new(name)).len())
             .unwrap_or(rel.len())
             .min(rel.len());
         let mut name_byte = rel.len() - name_len;
@@ -655,7 +665,12 @@ struct MatchCache {
     folders: bool,
     /// Number of index entries the cached matches were computed over.
     scanned: usize,
-    matches: Vec<(u32, i64)>,
+    /// All matching IDs for narrowing, including those below the display cap.
+    matches: Vec<u32>,
+    matched: usize,
+    /// Best greedy scores (or shallowest paths for an empty query).
+    best: Vec<(u32, i64)>,
+    browsing: bool,
 }
 
 #[derive(Debug, Default)]
@@ -687,6 +702,7 @@ impl SearchIndex {
         self.entries.len()
     }
 
+    #[cfg(test)]
     fn entry(&self, idx: u32) -> &FileEntry {
         &self.entries[idx as usize]
     }
@@ -696,120 +712,194 @@ impl SearchIndex {
     }
 
     fn replace_path(&mut self, old_path: &Path, new_path: &Path, root: &Path) {
-        let replacement = FileEntry::new(new_path.to_path_buf(), root);
-        match self.entries.iter_mut().find(|entry| entry.path == old_path) {
-            Some(entry) => *entry = replacement,
-            None => self.entries.push(replacement),
+        for entry in &mut self.entries {
+            if let Ok(rest) = entry.path.strip_prefix(old_path) {
+                let path = if rest.as_os_str().is_empty() {
+                    new_path.to_owned()
+                } else {
+                    new_path.join(rest)
+                };
+                *entry = if entry.folder {
+                    FileEntry::folder(path, root)
+                } else {
+                    FileEntry::new(path, root)
+                };
+            }
         }
         self.cache = None;
     }
 
-    /// Searches files, or folders when `folders` is set.
+    #[cfg(test)]
     fn search(&mut self, raw: &str, query: &Query, limit: usize, folders: bool) -> SearchResults {
-        if query.is_empty() {
-            self.cache = None;
-            return self.browse(limit, folders);
-        }
+        self.search_progressive(raw, query, limit, folders, || false, |_, _| true)
+            .unwrap()
+    }
 
+    /// Score only the new suffix on append. A narrower query revisits every
+    /// previous match, even ones that didn't make the visible shortlist.
+    fn search_progressive(
+        &mut self,
+        raw: &str,
+        query: &Query,
+        limit: usize,
+        folders: bool,
+        cancelled: impl Fn() -> bool,
+        mut publish: impl FnMut(&[FileEntry], SearchResults) -> bool,
+    ) -> Option<SearchResults> {
         let entries = &self.entries;
-        // Matchers keep scratch memory, so each worker thread gets its own.
+        let mut previous = self.cache.take().filter(|c| c.folders == folders);
+        let mut cache = if previous.as_ref().is_some_and(|c| c.query == raw) {
+            previous.take().unwrap()
+        } else {
+            MatchCache {
+                query: raw.to_owned(),
+                folders,
+                scanned: 0,
+                matches: Vec::new(),
+                matched: 0,
+                best: Vec::new(),
+                browsing: query.is_empty(),
+            }
+        };
+        let mut prior_ids = Vec::new();
+        let mut start = cache.scanned;
+        if let Some(old) = previous {
+            if !old.browsing && can_narrow(&old.query, raw) {
+                prior_ids = old.matches;
+                start = old.scanned;
+            }
+        }
+        let count = prior_ids.len() + (entries.len() - start);
+        let id_at = |i: usize| {
+            if i < prior_ids.len() {
+                prior_ids[i]
+            } else {
+                (start + (i - prior_ids.len())) as u32
+            }
+        };
         let init = || (Matcher::new(match_config()), Vec::new());
-        let score = |(matcher, buf): &mut (Matcher, Vec<char>), idx: usize| {
-            let entry = &entries[idx];
+        let score = |(matcher, buf): &mut (Matcher, Vec<char>), i| {
+            let id = id_at(i);
+            let entry = &entries[id as usize];
             if entry.folder != folders {
                 return None;
             }
             query
                 .score(entry, matcher, buf, false)
-                .map(|score| (idx as u32, rank_key(score, entry)))
+                .map(|s| (id, rank_key(s, entry)))
         };
-
-        let matches: Vec<(u32, i64)> = match self.cache.take() {
-            Some(cache) if cache.folders == folders && can_narrow(&cache.query, raw) => {
-                let mut matches: Vec<_> = cache
-                    .matches
-                    .par_iter()
-                    .map_init(init, |state, &(idx, _)| score(state, idx as usize))
-                    .flatten()
-                    .collect();
-                matches.par_extend(
-                    (cache.scanned..entries.len())
-                        .into_par_iter()
-                        .map_init(init, score)
-                        .flatten(),
-                );
-                matches
+        let mut last_sent = None::<Instant>;
+        for offset in (0..count).step_by(SEARCH_CHUNK) {
+            if cancelled() {
+                return None;
             }
-            _ => (0..entries.len())
-                .into_par_iter()
-                .map_init(init, score)
-                .flatten()
-                .collect(),
-        };
-
-        // The key already orders by score and then path length, so picking the
-        // best never touches the entries. Only the final page gets the full
-        // comparison.
-        let cheap = |a: &(u32, i64), b: &(u32, i64)| b.1.cmp(&a.1);
-        let shortlist = limit.max(1) * RESCORE_FACTOR;
-        let mut ranked: Vec<(u32, i64)> = matches
-            .par_chunks(16 * 1024)
-            .flat_map_iter(|chunk| {
-                let mut best = chunk.to_vec();
-                if best.len() > shortlist {
-                    best.select_nth_unstable_by(shortlist, cheap);
-                    best.truncate(shortlist);
+            let end = (offset + SEARCH_CHUNK).min(count);
+            let before = cache.best.len();
+            if cache.browsing {
+                cache.best.extend(
+                    (offset..end)
+                        .map(id_at)
+                        .filter(|&id| entries[id as usize].folder == folders)
+                        .map(|id| (id, 0)),
+                );
+            } else {
+                if end - offset < 1024 {
+                    let mut state = init();
+                    cache
+                        .best
+                        .extend((offset..end).filter_map(|i| score(&mut state, i)));
+                } else {
+                    cache.best.par_extend(
+                        (offset..end)
+                            .into_par_iter()
+                            .with_min_len(512)
+                            .map_init(init, score)
+                            .flatten(),
+                    );
                 }
-                best
-            })
-            .collect();
-        if ranked.len() > shortlist {
-            ranked.select_nth_unstable_by(shortlist, cheap);
-            ranked.truncate(shortlist);
+                cache
+                    .matches
+                    .extend(cache.best[before..].iter().map(|item| item.0));
+            }
+            cache.matched += cache.best.len() - before;
+            // Retain a full shortlist even when publishing only one screen.
+            let keep = if cache.browsing {
+                MAX_RESULTS
+            } else {
+                MAX_RESULTS * RESCORE_FACTOR
+            };
+            if cache.best.len() > keep {
+                cache
+                    .best
+                    .select_nth_unstable_by(keep, rank_order(entries, cache.browsing));
+                cache.best.truncate(keep);
+            }
+            if end < count
+                && cache.matched > 0
+                && last_sent
+                    .is_none_or(|sent| sent.elapsed() >= Duration::from_millis(BATCH_CHECK_MS))
+            {
+                if cancelled() || !publish(entries, cache.page(entries, query, LIVE_RESULTS)) {
+                    return None;
+                }
+                last_sent = Some(Instant::now());
+            }
         }
-        // Order the shortlist by the optimal alignment.
-        ranked
-            .par_iter_mut()
-            .for_each_init(init, |(matcher, buf), item| {
-                let entry = &entries[item.0 as usize];
-                if let Some(score) = query.score(entry, matcher, buf, true) {
-                    item.1 = rank_key(score, entry);
-                }
-            });
-        let items = take_best(&mut ranked, limit, |a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| compare_paths(&entries[a.0 as usize], &entries[b.0 as usize]))
-        });
+        cache.scanned = entries.len();
+        self.cache = Some(cache);
+        if cancelled() {
+            return None;
+        }
+        Some(self.cache.as_ref().unwrap().page(entries, query, limit))
+    }
+}
 
-        let matched = matches.len();
-        self.cache = Some(MatchCache {
-            query: raw.to_string(),
-            folders,
-            scanned: entries.len(),
-            matches,
-        });
-        SearchResults {
-            items: items.into_iter().map(|(idx, _)| idx).collect(),
-            matched,
+fn rank_order(
+    entries: &[FileEntry],
+    browsing: bool,
+) -> impl Fn(&(u32, i64), &(u32, i64)) -> Ordering + '_ {
+    move |a, b| {
+        let (left, right) = (&entries[a.0 as usize], &entries[b.0 as usize]);
+        if browsing {
+            left.depth
+                .cmp(&right.depth)
+                .then_with(|| left.rel_lower.cmp(&right.rel_lower))
+                .then_with(|| left.rel.cmp(&right.rel))
+        } else {
+            b.1.cmp(&a.1).then_with(|| compare_paths(left, right))
         }
     }
+}
 
-    /// Results for an empty query: shallow paths first, then alphabetical.
-    fn browse(&self, limit: usize, folders: bool) -> SearchResults {
-        let entries = &self.entries;
-        let mut ids: Vec<u32> = (0..entries.len() as u32)
-            .into_par_iter()
-            .filter(|&id| entries[id as usize].folder == folders)
-            .collect();
-        let matched = ids.len();
-        let items = take_best(&mut ids, limit, |a, b| {
-            let (a, b) = (&entries[*a as usize], &entries[*b as usize]);
-            a.depth
-                .cmp(&b.depth)
-                .then_with(|| a.rel_lower.cmp(&b.rel_lower))
-                .then_with(|| a.rel.cmp(&b.rel))
-        });
-        SearchResults { items, matched }
+impl MatchCache {
+    fn page(&self, entries: &[FileEntry], query: &Query, limit: usize) -> SearchResults {
+        let mut ranked = self.best.clone();
+        let order = rank_order(entries, self.browsing);
+        if !self.browsing && !ranked.is_empty() {
+            let shortlist = limit * RESCORE_FACTOR;
+            if ranked.len() > shortlist {
+                ranked.select_nth_unstable_by(shortlist, &order);
+                ranked.truncate(shortlist);
+            }
+            ranked.par_iter_mut().with_min_len(256).for_each_init(
+                || (Matcher::new(match_config()), Vec::new()),
+                |(matcher, buf), item| {
+                    let entry = &entries[item.0 as usize];
+                    if let Some(score) = query.score(entry, matcher, buf, true) {
+                        item.1 = rank_key(score, entry);
+                    }
+                },
+            );
+        }
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, &order);
+            ranked.truncate(limit);
+        }
+        ranked.sort_unstable_by(order);
+        SearchResults {
+            items: ranked.into_iter().map(|(id, _)| id).collect(),
+            matched: self.matched,
+        }
     }
 }
 
@@ -826,20 +916,6 @@ fn compare_paths(a: &FileEntry, b: &FileEntry) -> Ordering {
         .len()
         .cmp(&b.rel.len())
         .then_with(|| a.rel.cmp(&b.rel))
-}
-
-/// Sorts only the best `limit` items instead of the whole set.
-fn take_best<T, F>(items: &mut Vec<T>, limit: usize, compare: F) -> Vec<T>
-where
-    T: Send + Copy,
-    F: Fn(&T, &T) -> Ordering + Sync,
-{
-    if items.len() > limit && limit > 0 {
-        items.select_nth_unstable_by(limit, &compare);
-        items.truncate(limit);
-    }
-    items.par_sort_unstable_by(&compare);
-    std::mem::take(items)
 }
 
 /// What the finder lists: file names, folder names, or lines inside files.
@@ -870,8 +946,16 @@ impl SearchMode {
 }
 
 enum SearchRequest {
-    Query { text: String, mode: SearchMode },
-    Rename { old: PathBuf, new: PathBuf },
+    Query {
+        text: String,
+        mode: SearchMode,
+    },
+    Rename {
+        old: PathBuf,
+        new: PathBuf,
+        selection: Option<Selection>,
+    },
+    Expand,
 }
 
 /// One result: a file or folder, and in text mode the matching line.
@@ -891,6 +975,7 @@ impl Row {
 /// What the search thread sends back. The rows are copied out so the UI never
 /// has to touch the index.
 struct SearchUpdate {
+    generation: u64,
     query: String,
     mode: SearchMode,
     rows: Vec<Row>,
@@ -899,8 +984,18 @@ struct SearchUpdate {
     /// The query changed, so the selection goes back to the top.
     reset: bool,
     indexing_done: bool,
-    /// A text search is still running; more rows will follow.
+    /// A search is still running; more rows will follow.
     busy: bool,
+    text_stats: TextStats,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TextStats {
+    skipped: usize,
+    capped: usize,
+    per_file: usize,
+    limit: usize,
+    full: bool,
 }
 
 /// Text search results kept so newly indexed files can be searched without
@@ -909,8 +1004,7 @@ struct TextCache {
     query: String,
     scanned: usize,
     rows: Vec<Row>,
-    /// Stopped at the result limit.
-    full: bool,
+    stats: TextStats,
 }
 
 struct Searcher {
@@ -931,10 +1025,11 @@ struct Searcher {
     stale: bool,
     indexing_done: bool,
     text: Option<TextCache>,
+    expansion: usize,
     /// Bumped by the UI for every query, so a text search can tell that it
     /// has been overtaken.
     generation: Arc<AtomicU64>,
-    /// `generation` when the requests were last read.
+    /// Generation of the last request consumed.
     seen: u64,
 }
 
@@ -953,6 +1048,7 @@ impl Searcher {
             stale: true,
             indexing_done: false,
             text: None,
+            expansion: 1,
             generation,
             seen: 0,
         }
@@ -961,11 +1057,29 @@ impl Searcher {
     fn apply(&mut self, request: SearchRequest) {
         match request {
             SearchRequest::Query { text, mode } => {
+                if self.query != text || self.mode != mode {
+                    self.expansion = 1;
+                }
                 self.query = text;
                 self.mode = mode;
+                self.stale = true;
             }
-            SearchRequest::Rename { old, new } => {
+            SearchRequest::Expand => {
+                self.expansion = (self.expansion * 2).min(16);
+                self.text = None;
+                self.stale = true;
+            }
+            SearchRequest::Rename {
+                old,
+                new,
+                selection,
+            } => {
                 self.index.replace_path(&old, &new, &self.root);
+                if let Some(accept) = selection {
+                    self.index.entries.retain(|entry| {
+                        !entry.path.starts_with(&new) || accept(&entry.path, entry.folder)
+                    });
+                }
                 if let Some(pending) = &mut self.pending {
                     pending.replace_path(&old, &new, &self.root);
                 }
@@ -1026,8 +1140,17 @@ impl Searcher {
             .entries
             .iter()
             // A path that is not valid Unicode can't be rebuilt from `rel`.
-            .filter(|entry| entry.path.to_str().is_some())
-            .map(|entry| (entry.rel.clone(), entry.folder))
+            .filter_map(|entry| {
+                Some((
+                    entry
+                        .path
+                        .strip_prefix(&self.root)
+                        .ok()?
+                        .to_str()?
+                        .to_owned(),
+                    entry.folder,
+                ))
+            })
             .collect();
         thread::spawn(move || {
             let _ = index_cache::save(&save_to, entries);
@@ -1053,6 +1176,7 @@ impl Searcher {
 
     fn update_with(&self, rows: Vec<Row>, matched: usize, reset: bool, busy: bool) -> SearchUpdate {
         SearchUpdate {
+            generation: self.seen,
             query: self.query.clone(),
             mode: self.mode,
             rows,
@@ -1061,6 +1185,7 @@ impl Searcher {
             reset,
             indexing_done: self.indexing_done,
             busy,
+            text_stats: TextStats::default(),
         }
     }
 
@@ -1077,20 +1202,50 @@ impl Searcher {
         self.text = None;
         let parsed = Query::parse(&self.query);
         let folders = self.mode == SearchMode::Folders;
-        let results = self
-            .index
-            .search(&self.query, &parsed, MAX_RESULTS, folders);
-        let rows = results
-            .items
-            .iter()
-            .map(|&id| Row {
-                entry: self.index.entry(id).clone(),
-                hit: None,
-            })
-            .collect();
-        updates
-            .send(self.update_with(rows, results.matched, reset, false))
-            .is_ok()
+        let limit = if self.indexing_done {
+            MAX_RESULTS
+        } else {
+            LIVE_RESULTS
+        };
+        let cancelled = || self.generation.load(AtomicOrdering::SeqCst) != self.seen;
+        let mut frame = self.update_with(Vec::new(), 0, reset, true);
+        let rows = |entries: &[FileEntry], results: &SearchResults| {
+            results
+                .items
+                .iter()
+                .map(|&id| Row {
+                    entry: entries[id as usize].clone(),
+                    hit: None,
+                })
+                .collect()
+        };
+        let results = self.index.search_progressive(
+            &self.query,
+            &parsed,
+            limit,
+            folders,
+            cancelled,
+            |entries, page| {
+                let partial = SearchUpdate {
+                    query: frame.query.clone(),
+                    rows: rows(entries, &page),
+                    matched: page.matched,
+                    ..frame
+                };
+                frame.reset = false;
+                updates.send(partial).is_ok()
+            },
+        );
+        let Some(results) = results else {
+            return cancelled();
+        };
+        if cancelled() {
+            return true;
+        }
+        frame.busy = false;
+        frame.matched = results.matched;
+        frame.rows = rows(&self.index.entries, &results);
+        updates.send(frame).is_ok()
     }
 
     fn search_text(&mut self, reset: bool, updates: &Sender<SearchUpdate>) -> bool {
@@ -1111,39 +1266,54 @@ impl Searcher {
                 query: self.query.clone(),
                 scanned: 0,
                 rows: Vec::new(),
-                full: false,
+                stats: TextStats {
+                    per_file: grep::MAX_HITS_PER_FILE * self.expansion,
+                    limit: MAX_RESULTS * self.expansion,
+                    ..Default::default()
+                },
             },
         };
         let mut reset = reset;
         let mut last_sent = Instant::now();
         let total = self.index.len();
-        while !cache.full && cache.scanned < total {
+        while !cache.stats.full && cache.scanned < total {
             if self.generation.load(AtomicOrdering::SeqCst) != self.seen {
                 // A newer query is waiting; drop this one.
                 return true;
             }
             let end = (cache.scanned + TEXT_CHUNK).min(total);
-            let found: Vec<Row> = self.index.entries[cache.scanned..end]
+            let limit = cache.stats.per_file;
+            let found: Vec<_> = self.index.entries[cache.scanned..end]
                 .par_iter()
-                .filter(|entry| !entry.folder)
-                .flat_map_iter(|entry| {
-                    grep::search_file(&entry.path, &pattern, grep::MAX_HITS_PER_FILE)
-                        .into_iter()
-                        .map(|hit| Row {
-                            entry: entry.clone(),
-                            hit: Some(hit),
-                        })
-                })
+                .filter(|e| !e.folder)
+                .map(|e| (e, grep::search_file(&e.path, &pattern, limit + 1)))
                 .collect();
-            cache.rows.extend(found);
-            cache.scanned = end;
-            if cache.rows.len() >= MAX_RESULTS {
-                cache.rows.truncate(MAX_RESULTS);
-                cache.full = true;
+            for (entry, hits) in found {
+                let Some(hits) = hits else {
+                    cache.stats.skipped += 1;
+                    continue;
+                };
+                if hits.len() > limit {
+                    cache.stats.capped += 1;
+                }
+                let room = cache.stats.limit - cache.rows.len();
+                cache
+                    .rows
+                    .extend(hits.into_iter().take(limit.min(room)).map(|hit| Row {
+                        entry: entry.clone(),
+                        hit: Some(hit),
+                    }));
+                if cache.rows.len() >= cache.stats.limit {
+                    cache.stats.full = true;
+                    break;
+                }
             }
-            let more = !cache.full && cache.scanned < total;
+            cache.scanned = end;
+            let more = !cache.stats.full && cache.scanned < total;
             if more && last_sent.elapsed() >= Duration::from_millis(TEXT_PARTIAL_MS) {
-                let update = self.update_with(cache.rows.clone(), cache.rows.len(), reset, true);
+                let mut update =
+                    self.update_with(cache.rows.clone(), cache.rows.len(), reset, true);
+                update.text_stats = cache.stats;
                 if updates.send(update).is_err() {
                     return false;
                 }
@@ -1151,7 +1321,8 @@ impl Searcher {
                 last_sent = Instant::now();
             }
         }
-        let update = self.update_with(cache.rows.clone(), cache.rows.len(), reset, false);
+        let mut update = self.update_with(cache.rows.clone(), cache.rows.len(), reset, false);
+        update.text_stats = cache.stats;
         self.text = Some(cache);
         updates.send(update).is_ok()
     }
@@ -1172,7 +1343,7 @@ struct Sources {
 fn spawn_searcher(
     root: PathBuf,
     sources: Sources,
-    requests: Receiver<SearchRequest>,
+    requests: Receiver<(u64, SearchRequest)>,
     updates: Sender<SearchUpdate>,
     generation: Arc<AtomicU64>,
 ) {
@@ -1187,10 +1358,8 @@ fn spawn_searcher(
         let interval = Duration::from_millis(BATCH_CHECK_MS);
         let mut last_search: Option<Instant> = None;
         loop {
-            // Read the generation first: a query sent after this point
-            // cancels the search about to start.
-            searcher.seen = searcher.generation.load(AtomicOrdering::SeqCst);
-            while let Ok(request) = requests.try_recv() {
+            while let Ok((generation, request)) = requests.try_recv() {
+                searcher.seen = generation;
                 searcher.apply(request);
             }
             if let Some(receiver) = &remembered {
@@ -1212,14 +1381,20 @@ fn spawn_searcher(
                 if !searcher.update(&updates) {
                     return;
                 }
-                last_search = Some(Instant::now());
+                // An initial empty frame must not delay the first real paths.
+                let waiting_for_first = searcher.index.len() < LIVE_RESULTS
+                    && searcher.index.cache.as_ref().is_none_or(|c| c.matched == 0);
+                last_search = (!waiting_for_first).then(Instant::now);
                 continue;
             };
             let walk = batches.clone().unwrap_or_else(never);
             let old = remembered.clone().unwrap_or_else(never);
             select! {
                 recv(requests) -> request => match request {
-                    Ok(request) => searcher.apply(request),
+                    Ok((generation, request)) => {
+                        searcher.seen = generation;
+                        searcher.apply(request);
+                    },
                     // The finder has closed.
                     Err(_) => return,
                 },
@@ -1244,24 +1419,39 @@ fn spawn_searcher(
     });
 }
 
-/// Takes everything queued on `receiver`. True once the sender is gone.
+/// Leave time for input even when the walker keeps the queue full.
 fn drain(receiver: &Receiver<Vec<FileEntry>>, mut take: impl FnMut(Vec<FileEntry>)) -> bool {
-    loop {
+    for _ in 0..4 {
         match receiver.try_recv() {
             Ok(batch) => take(batch),
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => return true,
         }
     }
+    false
 }
 
 /// Reads the remembered index for `root` on its own thread.
-fn spawn_remembered(root: PathBuf, path: PathBuf) -> Receiver<Vec<FileEntry>> {
-    let (sender, receiver) = bounded(64);
+fn spawn_remembered(
+    root: PathBuf,
+    path: PathBuf,
+    accept: Option<Selection>,
+) -> Receiver<Vec<FileEntry>> {
+    let (sender, receiver) = bounded(16);
     thread::spawn(move || {
         let _ = index_cache::load(&path, |batch| {
             let entries = batch
                 .into_par_iter()
+                .with_min_len(256)
+                .filter(|(rel, folder)| {
+                    !rel.is_empty()
+                        && Path::new(rel)
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && accept
+                            .as_ref()
+                            .is_none_or(|accept| accept(&root.join(rel), *folder))
+                })
                 .map(|(rel, folder)| {
                     let path = root.join(rel);
                     if folder {
@@ -1343,7 +1533,10 @@ impl<'s> ParallelVisitorBuilder<'s> for IndexVisitorBuilder<'s> {
             rules: self.rules,
             sender: self.sender,
             indexed: self.indexed,
-            batch: Vec::with_capacity(CHUNK_SIZE),
+            batch: Vec::new(),
+            seen_file: false,
+            seen_folder: false,
+            last_flush: Instant::now(),
         })
     }
 }
@@ -1355,6 +1548,9 @@ struct IndexVisitor<'a> {
     sender: &'a Sender<Vec<FileEntry>>,
     indexed: &'a AtomicUsize,
     batch: Vec<FileEntry>,
+    seen_file: bool,
+    seen_folder: bool,
+    last_flush: Instant,
 }
 
 impl IndexVisitor<'_> {
@@ -1364,7 +1560,9 @@ impl IndexVisitor<'_> {
             return true;
         }
         let count = self.batch.len();
-        let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(CHUNK_SIZE));
+        let capacity = if count < 32 { 32 } else { CHUNK_SIZE };
+        let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(capacity));
+        self.last_flush = Instant::now();
         let sent = self.sender.send(batch).is_ok();
         if sent {
             self.indexed.fetch_add(count, AtomicOrdering::SeqCst);
@@ -1389,11 +1587,35 @@ impl ParallelVisitor for IndexVisitor<'_> {
         } else {
             FileEntry::new(entry.into_path(), self.root)
         };
-        if self.rules.matches(&file.rel) {
+        if self.rules.matches(
+            &file
+                .path
+                .strip_prefix(self.root)
+                .unwrap_or(&file.path)
+                .to_string_lossy(),
+        ) || self
+            .rules
+            .1
+            .as_ref()
+            .is_some_and(|accept| !accept(&file.path, file.folder))
+        {
             return WalkState::Continue;
         }
+        // A sparse directory can take much longer than a frame to fill a batch.
+        let seen = if file.folder {
+            &mut self.seen_folder
+        } else {
+            &mut self.seen_file
+        };
+        let first = !std::mem::replace(seen, true);
         self.batch.push(file);
-        if self.batch.len() >= CHUNK_SIZE && !self.flush() {
+        if (first
+            || self.batch.len() >= CHUNK_SIZE
+            || (self.batch.len() >= 32
+                && self.indexed.load(AtomicOrdering::Relaxed) < LIVE_RESULTS)
+            || self.last_flush.elapsed() >= Duration::from_millis(8))
+            && !self.flush()
+        {
             return WalkState::Quit;
         }
         WalkState::Continue
@@ -1614,8 +1836,22 @@ enum Action {
     Edit(Vec<PathBuf>, Option<u32>),
 }
 
+fn remap(path: &Path, old: &Path, new: &Path) -> PathBuf {
+    match path.strip_prefix(old) {
+        Ok(suffix) if suffix.as_os_str().is_empty() => new.to_owned(),
+        Ok(suffix) => new.join(suffix),
+        Err(_) => path.to_owned(),
+    }
+}
+
 struct App {
-    searches: Sender<SearchRequest>,
+    text_stats: TextStats,
+    selection: Option<Selection>,
+    patch: Option<Patch>,
+    explorer: Option<String>,
+    help: bool,
+    rename_identity: Option<(PathBuf, lla_plugin_utils::transfer::Identity)>,
+    searches: Sender<(u64, SearchRequest)>,
     generation: Arc<AtomicU64>,
     mode_kind: SearchMode,
     /// The mode of the rows on screen, which lags behind `mode_kind` until
@@ -1628,6 +1864,7 @@ struct App {
     query: LineEditor,
     parsed: Query,
     results: ResultList,
+    selection_moved: bool,
     mode: InputMode,
     status: Option<(String, Instant)>,
     show_icons: bool,
@@ -1646,11 +1883,17 @@ impl App {
     fn new(
         show_icons: bool,
         mode: SearchMode,
-        searches: Sender<SearchRequest>,
+        searches: Sender<(u64, SearchRequest)>,
         generation: Arc<AtomicU64>,
         previews: Sender<preview::Request>,
     ) -> Self {
         Self {
+            text_stats: TextStats::default(),
+            selection: None,
+            patch: None,
+            explorer: None,
+            help: false,
+            rename_identity: None,
             searches,
             generation,
             mode_kind: mode,
@@ -1661,6 +1904,7 @@ impl App {
             query: LineEditor::default(),
             parsed: Query::default(),
             results: ResultList::default(),
+            selection_moved: false,
             mode: InputMode::Normal,
             status: None,
             show_icons,
@@ -1675,9 +1919,13 @@ impl App {
         }
     }
 
+    fn request(&self, request: SearchRequest) {
+        let generation = self.generation.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let _ = self.searches.send((generation, request));
+    }
+
     fn search(&self) {
-        self.generation.fetch_add(1, AtomicOrdering::SeqCst);
-        let _ = self.searches.send(SearchRequest::Query {
+        self.request(SearchRequest::Query {
             text: self.query.text.clone(),
             mode: self.mode_kind,
         });
@@ -1688,17 +1936,22 @@ impl App {
         // behind what has been typed.
         self.parsed = Query::parse(&update.query);
         self.shown_mode = update.mode;
-        self.results.set(update.rows, update.matched, reset);
+        if reset {
+            self.selection_moved = false;
+        }
+        self.results
+            .set(update.rows, update.matched, !self.selection_moved);
         self.total = update.total;
         self.indexing_done = update.indexing_done;
         self.busy = update.busy;
+        self.text_stats = update.text_stats;
     }
 
     fn show_preview(&mut self, preview: preview::Preview) {
         if self.preview_pending.as_ref() == Some(&preview.request) {
             self.preview_pending = None;
+            self.preview = Some(preview);
         }
-        self.preview = Some(preview);
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
@@ -1721,20 +1974,34 @@ impl App {
     }
 
     /// The marked paths, or the selected one when nothing is marked.
+    fn actionable(&self, path: &Path) -> bool {
+        path.symlink_metadata().is_ok_and(|m| {
+            self.selection
+                .as_ref()
+                .is_none_or(|accept| accept(path, m.is_dir()))
+        })
+    }
+
     fn target_paths(&self) -> Vec<PathBuf> {
-        if self.results.marked.is_empty() {
+        let mut paths: Vec<_> = if self.results.marked.is_empty() {
             self.selected_entry()
-                .map(|entry| vec![entry.path.clone()])
-                .unwrap_or_default()
+                .map(|e| e.path.clone())
+                .into_iter()
+                .collect()
         } else {
-            let mut paths: Vec<_> = self.results.marked.iter().cloned().collect();
-            paths.sort();
-            paths
-        }
+            self.results.marked.iter().cloned().collect()
+        };
+        paths.retain(|p| self.actionable(p));
+        paths.sort();
+        paths
     }
 
     fn toggle_mark(&mut self) {
         if let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) {
+            if !self.actionable(&path) {
+                self.set_status("Unavailable or navigation only");
+                return;
+            }
             if !self.results.marked.remove(&path) {
                 self.results.marked.insert(path);
             }
@@ -1746,12 +2013,33 @@ impl App {
             return self.handle_rename_key(key);
         }
 
+        if self.help {
+            self.help = false;
+            return Action::Redraw;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::F(1) => {
+                self.help = true;
+                Action::Redraw
+            }
+            KeyCode::F(3) if self.mode_kind == SearchMode::Text => {
+                if self.text_stats.limit >= MAX_RESULTS * 16 {
+                    self.set_status("Limit reached. Refine your text query.");
+                } else {
+                    self.request(SearchRequest::Expand);
+                    self.busy = true;
+                }
+                Action::Redraw
+            }
             KeyCode::Esc => Action::Cancel,
             KeyCode::Char('c') if ctrl => Action::Cancel,
+            KeyCode::Enter if self.selected_entry().is_some() && self.target_paths().is_empty() => {
+                self.set_status("This entry is missing or filtered out");
+                Action::Redraw
+            }
             KeyCode::Enter => Action::Accept,
             KeyCode::Up => self.navigate(|list| list.move_by(-1)),
             KeyCode::Down => self.navigate(|list| list.move_by(1)),
@@ -1783,7 +2071,9 @@ impl App {
             }
             KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'y') => {
                 let paths = self.target_paths();
-                if !paths.is_empty() {
+                if paths.is_empty() {
+                    self.set_status("Copy path unavailable for missing or filtered entries");
+                } else {
                     let content = paths
                         .iter()
                         .map(|path| path.to_string_lossy())
@@ -1797,7 +2087,11 @@ impl App {
                 Action::Redraw
             }
             KeyCode::Char(c) if ctrl && c.eq_ignore_ascii_case(&'o') => {
-                for path in self.target_paths() {
+                let paths = self.target_paths();
+                if paths.is_empty() {
+                    self.set_status("Open unavailable for missing or filtered entries");
+                }
+                for path in paths {
                     if let Err(e) = open_path(&path) {
                         self.set_status(format!("Open failed: {}", e));
                     }
@@ -1807,13 +2101,15 @@ impl App {
             KeyCode::Char('e') if ctrl => {
                 let paths = self.target_paths();
                 if paths.is_empty() {
-                    Action::None
+                    self.set_status("Edit unavailable for missing or filtered entries");
+                    Action::Redraw
                 } else {
                     let line = if self.results.marked.is_empty() {
                         self.results
                             .selected_row()
                             .and_then(|row| row.hit.as_ref())
                             .map(|hit| hit.line)
+                            .or_else(|| self.patch.as_ref().and_then(|get| get(&paths[0]).1))
                     } else {
                         None
                     };
@@ -1826,8 +2122,31 @@ impl App {
                 Action::Search
             }
             KeyCode::F(2) => {
-                if let Some(entry) = self.selected_entry() {
-                    self.mode = InputMode::Rename(LineEditor::with_text(entry.name().to_string()));
+                if !self.indexing_done || self.busy || self.patch.is_some() {
+                    self.set_status("Rename is unavailable during indexing or Git review");
+                } else if let Some(entry) = self.selected_entry() {
+                    let path = entry.path.clone();
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_none_or(|n| n.chars().any(char::is_control))
+                    {
+                        self.set_status("Rename unavailable for non-UTF-8 or control characters");
+                        return Action::Redraw;
+                    }
+                    if !self.actionable(&path) {
+                        self.set_status("Navigation only");
+                        return Action::Redraw;
+                    }
+                    if let Err(reason) = crate::scan::protect_for_removal(&path) {
+                        self.set_status(reason);
+                        return Action::Redraw;
+                    }
+                    if let Ok(id) = lla_plugin_utils::transfer::Identity::read(&path) {
+                        self.mode =
+                            InputMode::Rename(LineEditor::with_text(entry.name().to_string()));
+                        self.rename_identity = Some((path, id));
+                    }
                 }
                 Action::Redraw
             }
@@ -1844,6 +2163,7 @@ impl App {
 
     fn navigate(&mut self, f: impl FnOnce(&mut ResultList)) -> Action {
         f(&mut self.results);
+        self.selection_moved = self.selected_entry().is_some();
         Action::Redraw
     }
 
@@ -1884,14 +2204,30 @@ impl App {
         if new_name.is_empty() || unchanged {
             return;
         }
+        if !self
+            .rename_identity
+            .take()
+            .is_some_and(|(path, id)| path == old_path && id.validate(&path).is_ok())
+            || !self.actionable(&old_path)
+            || crate::scan::protect_for_removal(&old_path).is_err()
+        {
+            self.set_status("Selection changed or protected. Refresh and retry.");
+            return;
+        }
         match rename_file(&old_path, new_name) {
             Ok(new_path) => {
-                if self.results.marked.remove(&old_path) {
-                    self.results.marked.insert(new_path.clone());
-                }
-                let _ = self.searches.send(SearchRequest::Rename {
+                let marks = std::mem::take(&mut self.results.marked);
+                self.results.marked = marks
+                    .into_iter()
+                    .map(|p| remap(&p, &old_path, &new_path))
+                    .filter(|p| self.actionable(p))
+                    .collect();
+                self.preview = None;
+                self.preview_pending = None;
+                self.request(SearchRequest::Rename {
                     old: old_path.clone(),
                     new: new_path.clone(),
+                    selection: self.selection.clone(),
                 });
                 self.set_status(format!("Renamed to {}", new_path.display()));
             }
@@ -1908,6 +2244,12 @@ impl App {
         let (width, height) = (width as usize, height as usize);
         if width < 10 || height < 4 {
             return Ok(());
+        }
+        if self.help {
+            if self.placed.take().is_some() {
+                clear_images(out);
+            }
+            return explorer::help(out, self.explorer.is_some(), width, height);
         }
         let list_height = height - 3;
         self.results.set_height(list_height);
@@ -1929,7 +2271,11 @@ impl App {
         queue!(
             out,
             cursor::MoveTo(0, 1),
-            Print(tint("─".repeat(width), palette::current().faint))
+            Print(if let Some(location) = &self.explorer {
+                tint(fit(location, width), palette::current().accent)
+            } else {
+                tint("─".repeat(width), palette::current().faint)
+            })
         )?;
 
         let rows = self.render_rows(list_width);
@@ -1943,7 +2289,13 @@ impl App {
         let wanted = self
             .preview
             .as_ref()
-            .filter(|_| preview_width > 0 && graphics::protocol() == Protocol::Kitty)
+            .filter(|shown| {
+                !preview.is_empty()
+                    && self
+                        .selected_entry()
+                        .is_some_and(|entry| entry.path == shown.request.path)
+                    && graphics::protocol() == Protocol::Kitty
+            })
             .and_then(|shown| {
                 let (graphic, top) = shown.graphic.as_ref()?;
                 Some((
@@ -2020,7 +2372,16 @@ impl App {
         let ui = palette::current();
         format!(
             " {}{}",
-            tint(self.mode_kind.label(), ui.muted),
+            tint(
+                if self.explorer.is_some() {
+                    "explore"
+                } else if self.patch.is_some() && self.mode_kind == SearchMode::Files {
+                    "changes"
+                } else {
+                    self.mode_kind.label()
+                },
+                ui.muted
+            ),
             PROMPT.color(ui.accent.colored()).bold()
         )
     }
@@ -2047,7 +2408,7 @@ impl App {
             format!("{} ", SPINNER_FRAMES[frame].color(accent))
         };
         let count = if self.shown_mode == SearchMode::Text {
-            let more = if self.results.matched >= MAX_RESULTS {
+            let more = if self.text_stats.full || self.text_stats.capped > 0 {
                 "+"
             } else {
                 ""
@@ -2072,7 +2433,7 @@ impl App {
                 "No files found".to_string()
             } else if self.mode_kind == SearchMode::Text && short {
                 format!("Type at least {TEXT_MIN_CHARS} characters to search inside files")
-            } else if self.busy || self.shown_mode != self.mode_kind {
+            } else if self.busy || !self.indexing_done || self.shown_mode != self.mode_kind {
                 "Searching...".to_string()
             } else {
                 format!("No matches ({} files indexed)", self.total)
@@ -2080,8 +2441,8 @@ impl App {
             return vec![format!("  {}", tint(message, palette::current().muted))];
         }
 
-        let show_meta = width >= 70;
-        let show_perms = width >= 100;
+        // Consecutive text hits share a path. Reuse its kind only for this frame.
+        let mut last_hit: Option<(&Path, FileKind)> = None;
         let window = self
             .results
             .items
@@ -2096,23 +2457,23 @@ impl App {
                 let selected = idx == self.results.selected;
                 let marked = self.results.marked.contains(&entry.path);
                 if let Some(hit) = &row.hit {
-                    return render_hit_row(entry, hit, selected, marked, self.show_icons, width);
+                    let kind = match last_hit {
+                        Some((path, kind)) if path == entry.path.as_path() => kind,
+                        _ => FileKind::of_path(&entry.path),
+                    };
+                    last_hit = Some((&entry.path, kind));
+                    return render_hit_row(
+                        entry,
+                        hit,
+                        kind,
+                        selected,
+                        marked,
+                        self.show_icons,
+                        width,
+                    );
                 }
                 let positions = self.parsed.positions(entry, &mut self.matcher.borrow_mut());
-                let meta = if show_meta {
-                    entry_meta(&entry.path, show_perms)
-                } else {
-                    String::new()
-                };
-                render_row(
-                    entry,
-                    &positions,
-                    selected,
-                    marked,
-                    self.show_icons,
-                    &meta,
-                    width,
-                )
+                render_row(entry, &positions, selected, marked, self.show_icons, width)
             })
             .collect()
     }
@@ -2147,7 +2508,16 @@ impl App {
                     )
                 };
                 let body = match &self.status {
-                    Some((message, _)) => tint(message, ui.success),
+                    Some((message, _)) => tint(preview::sanitize(message), ui.success),
+                    None if self.explorer.is_some()=>hint(" F1 help · F3 actions · F4 sort · Tab mark · ← parent · ↵ enter · Esc quit"),
+                    None if self.mode_kind==SearchMode::Text=>{
+                        let stats=self.text_stats;
+                        let mut notes=Vec::new();
+                        if stats.full || stats.capped>0 {notes.push(format!("F3 expand · {} per file / {} total",stats.per_file,stats.limit));}
+                        if stats.skipped>0 {notes.push(format!("{} skipped (binary, >8 MiB or unreadable)",stats.skipped));}
+                        notes.push("F1 help · ^e edit".into());
+                        hint(&notes.join(" · "))
+                    },
                     None => {
                         let preview_hint = if width >= PREVIEW_MIN_WIDTH {
                             " ^t preview ·"
@@ -2155,7 +2525,7 @@ impl App {
                             ""
                         };
                         hint(&format!(
-                            " ↵ select · tab mark ·{} ^e edit · F2 rename · ^y copy · ^o open · ^g/M-g top/end · esc quit",
+                            " F1 help · ↵ select · tab mark ·{} ^e edit · F2 rename · ^y copy · ^o open · ^g/M-g top/end · esc quit",
                             preview_hint
                         ))
                     }
@@ -2165,12 +2535,20 @@ impl App {
         }
     }
 
-    /// The preview for the selected file. Previews are built on another
-    /// thread; until the new one arrives the previous one stays up.
+    /// Only show a completed preview matching this selection.
     fn preview_lines(&mut self, height: usize, width: usize) -> Vec<String> {
         let Some(row) = self.results.selected_row() else {
             return Vec::new();
         };
+        let review_deleted = self.patch.is_some()
+            && row
+                .entry
+                .path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if !(review_deleted || self.actionable(&row.entry.path)) {
+            return Vec::new();
+        }
         let request = preview::Request {
             path: row.entry.path.clone(),
             height,
@@ -2183,10 +2561,11 @@ impl App {
             .is_some_and(|shown| shown.request == request);
         if !ready && self.preview_pending.as_ref() != Some(&request) {
             let _ = self.previews.send(request.clone());
-            self.preview_pending = Some(request);
+            self.preview_pending = Some(request.clone());
         }
         self.preview
             .as_ref()
+            .filter(|shown| shown.request == request)
             .map(|shown| shown.lines.clone())
             .unwrap_or_default()
     }
@@ -2249,6 +2628,7 @@ fn highlight_runs(
 fn render_hit_row(
     entry: &FileEntry,
     hit: &grep::Hit,
+    kind: FileKind,
     selected: bool,
     marked: bool,
     show_icons: bool,
@@ -2265,7 +2645,7 @@ fn render_hit_row(
     } else {
         " ".to_string()
     };
-    let base = colorize_file_name(&entry.path).fgcolor();
+    let base = colorize_file_name_as(&entry.path, kind).fgcolor();
     let name = match base {
         Some(color) => entry.name().color(color),
         None => entry.name().normal(),
@@ -2279,8 +2659,9 @@ fn render_hit_row(
             ui.muted,
         )
     };
-    let location = format_with_icon(
+    let location = format_with_icon_as(
         &entry.path,
+        kind,
         format!("{dir}{name}{}", tint(format!(":{}", hit.line), ui.faint)),
         show_icons,
     );
@@ -2316,10 +2697,21 @@ fn highlight_ranges(
     highlight_runs(text, 0, &positions, plain, highlighted)
 }
 
-fn entry_meta(path: &Path, show_perms: bool) -> String {
-    let Ok(metadata) = path.metadata() else {
-        return String::new();
+fn entry_meta(path: &Path, width: usize) -> (FileKind, String) {
+    if width < 70 {
+        return (FileKind::of_path(path), String::new());
+    }
+    let Ok(mut metadata) = path.symlink_metadata() else {
+        return (FileKind::File, String::new());
     };
+    let kind = FileKind::of_entry(path, Some(&fs_metadata::from_metadata(&metadata)));
+    // Style the link itself, but keep displaying its target's size, date and permissions.
+    if metadata.is_symlink() {
+        let Ok(target) = path.metadata() else {
+            return (kind, String::new());
+        };
+        metadata = target;
+    }
     let modified = metadata
         .modified()
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -2329,12 +2721,13 @@ fn entry_meta(path: &Path, show_perms: bool) -> String {
         format!("{:>7}", colorize_size(metadata.len()))
     };
     let date = colorize_date(&modified);
-    if show_perms {
+    let details = if width >= 100 {
         let perms = colorize_permissions(fs_metadata::permission_mode(&metadata), Some("symbolic"));
         format!("{}  {}  {}", perms, size, date)
     } else {
         format!("{}  {}", size, date)
-    }
+    };
+    (kind, details)
 }
 
 fn render_row(
@@ -2343,11 +2736,11 @@ fn render_row(
     selected: bool,
     marked: bool,
     show_icons: bool,
-    meta: &str,
     width: usize,
 ) -> String {
     let ui = palette::current();
-    let base = colorize_file_name(&entry.path).fgcolor();
+    let (kind, meta) = entry_meta(&entry.path, width);
+    let base = colorize_file_name_as(&entry.path, kind).fgcolor();
 
     let pointer = if selected {
         "▌".color(ui.accent.colored()).bold().to_string()
@@ -2383,7 +2776,7 @@ fn render_row(
     } else {
         name
     };
-    let name = format_with_icon(&entry.path, name, show_icons);
+    let name = format_with_icon_as(&entry.path, kind, name, show_icons);
     let dir = highlight_runs(
         entry.dir(),
         0,
@@ -2406,7 +2799,7 @@ fn render_row(
     if meta.is_empty() {
         return left;
     }
-    let meta_width = console::measure_text_width(meta);
+    let meta_width = console::measure_text_width(&meta);
     let room = width.saturating_sub(meta_width + 2);
     format!("{}  {}", fit(&left, room), meta)
 }
@@ -2463,6 +2856,10 @@ impl Drop for TerminalSession {
 
 #[derive(Clone)]
 pub struct FuzzyLister {
+    selection: Option<Selection>,
+    navigation: Option<Navigation>,
+    explore: bool,
+    changes: Option<(Vec<PathBuf>, Patch)>,
     config: crate::config::Config,
     respect_gitignore: bool,
     show_icons: bool,
@@ -2477,6 +2874,10 @@ impl FuzzyLister {
         mode: SearchMode,
     ) -> Self {
         Self {
+            selection: None,
+            navigation: None,
+            explore: false,
+            changes: None,
             show_icons,
             config,
             respect_gitignore,
@@ -2484,32 +2885,103 @@ impl FuzzyLister {
         }
     }
 
+    pub fn with_selection(mut self, accept: Selection) -> Self {
+        self.selection = Some(accept);
+        self
+    }
+
+    pub fn with_navigation(mut self, allowed: Navigation) -> Self {
+        self.navigation = Some(allowed);
+        self
+    }
+
+    pub fn explore(mut self) -> Self {
+        self.explore = true;
+        self
+    }
+
+    pub fn with_changes(mut self, paths: Vec<PathBuf>, preview: Patch) -> Self {
+        self.changes = Some((paths, preview));
+        self
+    }
+
     fn run_interactive(&self, directory: &str) -> Result<Vec<PathBuf>> {
+        let _colors = crate::theme::report::picker_colors();
         let root = PathBuf::from(directory);
-        let rules = Arc::new(IgnoreRules::new(&self.config.listers.fuzzy.ignore_patterns));
-        let (sender, receiver) = bounded::<Vec<FileEntry>>(256);
+        if self.explore {
+            return explorer::run(self, root);
+        }
+        let mut rules = IgnoreRules::new(&self.config.listers.fuzzy.ignore_patterns);
+        rules.1 = self.selection.clone();
+        let rules = Arc::new(rules);
+        let selection = if self.changes.is_some() {
+            self.selection.clone()
+        } else {
+            let scope = root.clone();
+            let rules = rules.clone();
+            let check: Selection = Arc::new(move |path, dir| {
+                let Ok(rel) = path.strip_prefix(&scope) else {
+                    return false;
+                };
+                !rules.matches(&rel.to_string_lossy())
+                    && rules.1.as_ref().is_none_or(|accept| accept(path, dir))
+            });
+            Some(check)
+        };
+        let (sender, receiver) = bounded::<Vec<FileEntry>>(16);
         let indexed = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicBool::new(false));
-        spawn_indexer(
-            root.clone(),
-            self.respect_gitignore,
-            rules,
-            sender,
-            Arc::clone(&indexed),
-            Arc::clone(&done),
-        );
+        if let Some((paths, _)) = &self.changes {
+            // The provider filter may be narrower than the Git path scope.
+            // Only deleted paths already admitted by the caller lack metadata.
+            let paths = paths.clone();
+            let scope = root.clone();
+            let filter = self.selection.clone();
+            let count = indexed.clone();
+            thread::spawn(move || {
+                for chunk in paths.chunks(CHUNK_SIZE) {
+                    let entries = chunk
+                        .iter()
+                        .filter(|p| {
+                            filter
+                                .as_ref()
+                                .is_none_or(|accept| match p.symlink_metadata() {
+                                    Ok(meta) => accept(p, meta.is_dir()),
+                                    Err(e) => e.kind() == io::ErrorKind::NotFound,
+                                })
+                        })
+                        .map(|p| FileEntry::new(p.clone(), &scope))
+                        .collect::<Vec<_>>();
+                    count.fetch_add(entries.len(), AtomicOrdering::Relaxed);
+                    if sender.send(entries).is_err() {
+                        break;
+                    }
+                }
+            });
+        } else {
+            spawn_indexer(
+                root.clone(),
+                self.respect_gitignore,
+                rules,
+                sender,
+                Arc::clone(&indexed),
+                Arc::clone(&done),
+            );
+        }
 
         let fuzzy = &self.config.listers.fuzzy;
-        let save_to = fuzzy
-            .remember_index
+        // Only persist an unrestricted index. A filtered search can read it
+        // after checking each candidate, but must not poison subsequent runs.
+        // Git ignore files can change independently of finder settings.
+        let cache = (fuzzy.remember_index && self.changes.is_none() && !self.respect_gitignore)
             .then(|| index_cache::location(&root, self.respect_gitignore, &fuzzy.ignore_patterns))
             .flatten();
-        let remembered = save_to
-            .clone()
+        let save_to = cache.clone().filter(|_| self.selection.is_none());
+        let remembered = cache
             .filter(|path| path.exists())
-            .map(|path| spawn_remembered(root.clone(), path));
+            .map(|path| spawn_remembered(root.clone(), path, selection.clone()));
         let (search_sender, search_requests) = unbounded();
-        let (update_sender, updates) = unbounded();
+        let (update_sender, updates) = bounded(4);
         let generation = Arc::new(AtomicU64::new(0));
         spawn_searcher(
             root,
@@ -2524,7 +2996,14 @@ impl FuzzyLister {
         );
         let (preview_sender, preview_requests) = unbounded();
         let (preview_done, previews) = unbounded();
-        preview::spawn_worker(preview_requests, preview_done);
+        let patch = self.changes.as_ref().map(|(_, cb)| cb.clone());
+        preview::spawn_worker(
+            preview_requests,
+            preview_done,
+            patch.clone(),
+            selection.clone(),
+            self.respect_gitignore,
+        );
         preview::warm_up();
 
         let mut session = TerminalSession::enter()?;
@@ -2535,43 +3014,54 @@ impl FuzzyLister {
             generation,
             preview_sender,
         );
+        app.selection = selection;
+        app.patch = patch;
         if self.mode != SearchMode::Files {
             app.search();
         }
-        let poll_interval = Duration::from_millis(POLL_INTERVAL_MS);
+        let mut accept_when_ready = false;
         let spinner_interval = Duration::from_millis(SPINNER_INTERVAL_MS);
         let mut last_draw = Instant::now();
         let mut dirty = true;
 
         loop {
-            let mut latest = None;
-            let mut reset = false;
-            while let Ok(update) = updates.try_recv() {
-                reset |= update.reset;
-                latest = Some(update);
-            }
-            if let Some(update) = latest {
-                app.apply(update, reset);
-                dirty = true;
-            }
-            while let Ok(preview) = previews.try_recv() {
-                app.show_preview(preview);
-                dirty = true;
-            }
-            app.indexed = indexed.load(AtomicOrdering::SeqCst);
-
             // Wait for input, then drain everything already queued so a burst
             // of keystrokes triggers a single search and a single redraw.
-            if event::poll(poll_interval)? {
+            let wait = if dirty || !updates.is_empty() || !previews.is_empty() {
+                Duration::ZERO
+            } else if app.busy || !app.indexing_done || app.preview_pending.is_some() {
+                Duration::from_millis(1)
+            } else {
+                spinner_interval
+            };
+            let mut request_search = false;
+            if event::poll(wait)? {
                 loop {
                     match event::read()? {
                         Event::Key(key) if key.kind != KeyEventKind::Release => {
+                            accept_when_ready = false;
+                            // Expand operates on the query just typed in this burst.
+                            if request_search && key.code == KeyCode::F(3) {
+                                app.search();
+                                request_search = false;
+                            }
                             match app.handle_key(key) {
                                 Action::None => {}
                                 Action::Redraw => dirty = true,
                                 Action::Search => {
-                                    app.search();
+                                    // Do not let Enter or another action use the previous query.
+                                    app.results.set(Vec::new(), 0, true);
+                                    app.preview_pending = None;
+                                    app.busy = true;
+                                    request_search = true;
                                     dirty = true;
+                                }
+                                Action::Accept
+                                    if app.results.marked.is_empty()
+                                        && app.selected_entry().is_none()
+                                        && (app.busy || !app.indexing_done) =>
+                                {
+                                    accept_when_ready = true;
                                 }
                                 Action::Accept => return Ok(app.accept()),
                                 Action::Cancel => return Ok(Vec::new()),
@@ -2606,6 +3096,41 @@ impl FuzzyLister {
                 }
             }
 
+            if request_search {
+                app.search();
+            }
+            // Handle keys against the row the user saw before changing rank.
+            let mut latest = None;
+            let mut reset = false;
+            while let Ok(update) = updates.try_recv() {
+                if update.generation != app.generation.load(AtomicOrdering::SeqCst)
+                    || update.query != app.query.text
+                    || update.mode != app.mode_kind
+                {
+                    continue;
+                }
+                reset |= update.reset;
+                latest = Some(update);
+            }
+            if let Some(update) = latest {
+                app.apply(update, reset);
+                dirty = true;
+            }
+            while let Ok(preview) = previews.try_recv() {
+                app.show_preview(preview);
+                dirty = true;
+            }
+            app.indexed = indexed.load(AtomicOrdering::SeqCst);
+
+            if accept_when_ready && !app.busy && app.indexing_done {
+                let paths = app.accept();
+                if !paths.is_empty() || app.selected_entry().is_none() {
+                    return Ok(paths);
+                }
+                accept_when_ready = false;
+                app.set_status("This entry is missing or filtered out");
+                dirty = true;
+            }
             if app.expire_status() {
                 dirty = true;
             }
@@ -2662,7 +3187,7 @@ mod tests {
     #[ignore]
     fn fuzzy_typing_speed() {
         let root = PathBuf::from(std::env::var("LLA_FUZZY_BENCH").unwrap());
-        let (sender, receiver) = bounded::<Vec<FileEntry>>(256);
+        let (sender, receiver) = bounded::<Vec<FileEntry>>(16);
         let indexed = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicBool::new(false));
         spawn_indexer(
@@ -2806,6 +3331,113 @@ mod tests {
         index.extend(vec![entry("two.rs")]);
         assert_eq!(search(&mut index, "rs").len(), 2);
         assert_eq!(search(&mut index, "rs ").len(), 2);
+    }
+
+    #[test]
+    fn live_pages_grow_to_the_same_final_ranking_as_a_fresh_search() {
+        let files: Vec<_> = (0..SEARCH_CHUNK + 400)
+            .map(|n| entry(&format!("tree/file{n:05}.rs")))
+            .collect();
+        let mut growing = SearchIndex::new();
+        for raw in ["", "fi", "file", "'file", "!", "!123", "rs$"] {
+            let query = Query::parse(raw);
+            growing.entries.clear();
+            growing.cache = None;
+            for chunk in files.chunks(750) {
+                growing.extend(chunk.to_vec());
+                let live = growing.search(raw, &query, LIVE_RESULTS, false);
+                assert!(live.items.len() <= LIVE_RESULTS);
+            }
+            growing.extend(vec![entry("file.rs")]);
+            let actual = growing.search(raw, &query, MAX_RESULTS, false);
+            let mut fresh = SearchIndex::new();
+            fresh.extend(growing.entries.clone());
+            let expected = fresh.search(raw, &query, MAX_RESULTS, false);
+            assert_eq!(actual.matched, expected.matched, "{raw}");
+            assert_eq!(actual.items, expected.items, "{raw}");
+        }
+    }
+
+    #[test]
+    fn replacing_a_query_interrupts_scoring_before_the_last_chunk() {
+        let mut index = SearchIndex::new();
+        index.extend(vec![entry("one"); SEARCH_CHUNK + 1]);
+        index.extend(vec![entry("other")]);
+        let stop = std::cell::Cell::new(false);
+        let result = index.search_progressive(
+            "o",
+            &Query::parse("o"),
+            MAX_RESULTS,
+            false,
+            || stop.get(),
+            |_, page| {
+                assert_eq!(page.matched, SEARCH_CHUNK);
+                assert_eq!(page.items.len(), LIVE_RESULTS);
+                stop.set(true);
+                true
+            },
+        );
+        assert!(stop.get() && result.is_none());
+        assert_eq!(search(&mut index, "other"), ["other"]);
+    }
+
+    #[test]
+    fn queries_while_the_walker_is_open_include_late_files_and_folders() {
+        let (feed, walk) = bounded(4);
+        let (query, requests) = unbounded();
+        let (output, updates) = bounded(4);
+        spawn_searcher(
+            PathBuf::from("/root"),
+            Sources {
+                walk,
+                remembered: None,
+                save_to: None,
+            },
+            requests,
+            output,
+            Arc::new(AtomicU64::new(0)),
+        );
+        let next = |mode, text: &str, name: &str, done| loop {
+            let frame = updates.recv_timeout(Duration::from_secs(5)).unwrap();
+            if frame.mode == mode
+                && frame.query == text
+                && !frame.busy
+                && frame.indexing_done == done
+                && frame.rows.first().is_some_and(|r| r.entry.rel == name)
+            {
+                return;
+            }
+        };
+        feed.send(vec![entry("first")]).unwrap();
+        next(SearchMode::Files, "", "first", false);
+        query
+            .send((
+                0,
+                SearchRequest::Query {
+                    text: "late".into(),
+                    mode: SearchMode::Files,
+                },
+            ))
+            .unwrap();
+        feed.send(vec![entry("late.txt")]).unwrap();
+        next(SearchMode::Files, "late", "late.txt", false);
+        query
+            .send((
+                0,
+                SearchRequest::Query {
+                    text: "late".into(),
+                    mode: SearchMode::Folders,
+                },
+            ))
+            .unwrap();
+        feed.send(vec![FileEntry::folder(
+            "/root/late".into(),
+            Path::new("/root"),
+        )])
+        .unwrap();
+        next(SearchMode::Folders, "late", "late", false);
+        drop(feed);
+        next(SearchMode::Folders, "late", "late", true);
     }
 
     #[test]
@@ -2967,10 +3599,13 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
         );
         requests
-            .send(SearchRequest::Query {
-                text: text.into(),
-                mode,
-            })
+            .send((
+                0,
+                SearchRequest::Query {
+                    text: text.into(),
+                    mode,
+                },
+            ))
             .unwrap();
         let update = updates
             .iter()
@@ -3046,7 +3681,8 @@ mod tests {
                 root.clone(),
                 Sources {
                     walk,
-                    remembered: remembered.then(|| spawn_remembered(root.clone(), cache.clone())),
+                    remembered: remembered
+                        .then(|| spawn_remembered(root.clone(), cache.clone(), None)),
                     save_to: Some(cache.clone()),
                 },
                 request_receiver,
@@ -3054,10 +3690,13 @@ mod tests {
                 Arc::new(AtomicU64::new(0)),
             );
             requests
-                .send(SearchRequest::Query {
-                    text: "main.rs".into(),
-                    mode: SearchMode::Files,
-                })
+                .send((
+                    0,
+                    SearchRequest::Query {
+                        text: "main.rs".into(),
+                        mode: SearchMode::Files,
+                    },
+                ))
                 .unwrap();
             let mut first = None;
             let mut most = None;
@@ -3120,7 +3759,7 @@ mod tests {
             root.clone(),
             Sources {
                 walk,
-                remembered: Some(spawn_remembered(root.clone(), cache.clone())),
+                remembered: Some(spawn_remembered(root.clone(), cache.clone(), None)),
                 save_to: Some(cache.clone()),
             },
             request_receiver,
@@ -3201,10 +3840,13 @@ mod tests {
             .unwrap();
         drop(batch_sender);
         requests
-            .send(SearchRequest::Query {
-                text: "main".into(),
-                mode: SearchMode::Files,
-            })
+            .send((
+                0,
+                SearchRequest::Query {
+                    text: "main".into(),
+                    mode: SearchMode::Files,
+                },
+            ))
             .unwrap();
         let update = updates
             .iter()
@@ -3230,6 +3872,38 @@ mod tests {
         assert!(!rules.matches("src/main.rs"));
         assert!(rules.prunes_dir("web/node_modules"));
         assert!(!rules.prunes_dir("dist"));
+    }
+
+    #[test]
+    fn visible_row_metadata_respects_width_and_refreshes_file_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("item");
+        std::fs::write(&path, b"test").unwrap();
+        assert_eq!(entry_meta(&path, 69), (FileKind::File, String::new()));
+        let (kind, details) = entry_meta(&path, 70);
+        assert_eq!(kind, FileKind::File);
+        assert!(!details.is_empty());
+        assert!(entry_meta(&path, 100).1.ends_with(&details));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(entry_meta(&path, 100), (FileKind::File, String::new()));
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(entry_meta(&path, 100).0, FileKind::Directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn visible_symlink_keeps_link_style_and_target_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::write(&target, b"test").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let details = entry_meta(&target, 100).1;
+        assert!(!details.is_empty());
+        assert_eq!(entry_meta(&link, 100), (FileKind::Symlink, details));
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(entry_meta(&link, 100), (FileKind::Symlink, String::new()));
     }
 
     #[test]
@@ -3262,5 +3936,137 @@ mod tests {
         assert!(rename_file(&a, "sub/c.txt").is_err());
         let renamed = rename_file(&a, "c.txt").unwrap();
         assert_eq!(std::fs::read_to_string(renamed).unwrap(), "a");
+    }
+
+    #[test]
+    fn renaming_folder_remaps_only_descendants_and_rechecks_scope() {
+        let root = PathBuf::from("/root");
+        let mut searcher = Searcher::new(root.clone(), Arc::new(AtomicU64::default()));
+        searcher.add(vec![
+            FileEntry::folder(root.join("src"), &root),
+            FileEntry::folder(root.join("src/lib"), &root),
+            entry("src/lib/t.rs"),
+            entry("src/omit"),
+            entry("src2/lib/t.rs"),
+        ]);
+        searcher.apply(SearchRequest::Rename {
+            old: root.join("src"),
+            new: root.join("new"),
+            selection: Some(Arc::new(|p, _| !p.ends_with("new/omit"))),
+        });
+        let entries = &searcher.index.entries;
+        assert_eq!(entries.len(), 4);
+        assert!(entries[0].folder && entries[1].folder);
+        assert_eq!(entries[2].path, root.join("new/lib/t.rs"));
+        assert_eq!(entries[3].path, root.join("src2/lib/t.rs"));
+    }
+
+    #[test]
+    fn both_sources_obey_scope_before_results() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["private", "allowed"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let cache = d.path().join("cache");
+        index_cache::save(
+            &cache,
+            vec![
+                ("private".into(), false),
+                ("allowed".into(), false),
+                ("../outside".into(), false),
+            ],
+        )
+        .unwrap();
+        let allow: Selection = Arc::new(|p, _| !p.ends_with("private"));
+        let saved = spawn_remembered(root.clone(), cache, Some(allow.clone()));
+        let (tx, fresh) = unbounded();
+        spawn_indexer(
+            root,
+            false,
+            Arc::new(IgnoreRules(vec![], Some(allow))),
+            tx,
+            Arc::new(AtomicUsize::default()),
+            Arc::new(AtomicBool::default()),
+        );
+        for source in [saved, fresh] {
+            let names: Vec<_> = source.iter().flatten().map(|entry| entry.rel).collect();
+            assert_eq!(names, ["allowed"]);
+        }
+    }
+
+    #[test]
+    fn text_discloses_skips_and_expansion_restarts_at_first_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("data"), "match\n".repeat(30)).unwrap();
+        std::fs::write(root.join("binary"), b"match\0").unwrap();
+        std::fs::File::create(root.join("large"))
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        let mut worker = Searcher::new(root.to_path_buf(), Arc::new(AtomicU64::default()));
+        worker.add(
+            ["data", "binary", "large"]
+                .into_iter()
+                .map(|p| FileEntry::new(root.join(p), root))
+                .collect(),
+        );
+        worker.apply(SearchRequest::Query {
+            text: "match".into(),
+            mode: SearchMode::Text,
+        });
+        let (tx, rx) = unbounded();
+        worker.update(&tx);
+        let first = rx.recv().unwrap();
+        assert_eq!(first.rows.len(), 20);
+        assert_eq!(first.text_stats.skipped, 2);
+        assert_eq!(first.text_stats.capped, 1);
+        worker.apply(SearchRequest::Expand);
+        worker.update(&tx);
+        let next = rx.recv().unwrap();
+        assert_eq!(next.text_stats.capped, 0);
+        assert_eq!(next.rows.len(), 30);
+        assert_eq!(next.text_stats.limit, 4000);
+    }
+
+    #[test]
+    fn terminal_controls_are_escaped_without_changing_picked_path() {
+        let e = entry("src/a\x1b[2J\t.rs");
+        assert_eq!(e.path.file_name().unwrap(), "a\x1b[2J\t.rs");
+        assert!(!e.name().chars().any(char::is_control));
+    }
+
+    #[test]
+    fn patch_preview_respects_filter_for_existing_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file.txt");
+        std::fs::write(&path, "private").unwrap();
+        let (tx, rx) = unbounded();
+        let mut app = App::new(
+            false,
+            SearchMode::Files,
+            unbounded().0,
+            Arc::new(AtomicU64::default()),
+            tx,
+        );
+        app.selection = Some(Arc::new(|_, _| false));
+        app.patch = Some(Arc::new(|_| ("patch".into(), Some(1))));
+        app.results.set(
+            vec![Row {
+                entry: FileEntry::new(path.clone(), root.path()),
+                hit: None,
+            }],
+            1,
+            true,
+        );
+        assert!(app.preview_lines(20, 60).is_empty());
+        assert!(rx.is_empty());
+        assert!(app.accept().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        app.preview_lines(20, 60);
+        assert_eq!(rx.try_recv().unwrap().path, path);
+        assert!(app.accept().is_empty());
     }
 }

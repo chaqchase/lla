@@ -34,3 +34,32 @@ lla_plugin_sdk::export_plugin!(Example);
 
 Every plugin crate must contain a valid schema-3 `plugin.toml` at its crate
 root. The export macro validates and embeds that file in the compiled artifact.
+
+## Expose a numeric field for selection
+
+Declare the field in the provider manifest. Set each operation explicitly.
+
+```toml
+[[fields]]
+name = "cyclomatic_complexity"
+type = "integer"
+sortable = true
+filterable = true
+```
+
+Insert the typed integer when a file can be analyzed. Keep the formatted label separate and omit missing measurements.
+
+```rust
+use lla_plugin_sdk::{interface::proto::DecoratedEntry, value, DecoratedEntryExt};
+
+fn add_metric(entry: &mut DecoratedEntry, score: i64) {
+    entry.insert_field("cyclomatic_complexity", value::integer(score), score.to_string());
+}
+```
+
+The bundled [code complexity provider](../plugins/code_complexity/src/lib.rs) shows a complete batch implementation. After installing it, try the following in a directory with source files.
+
+```bash
+lla plugin fields
+lla --enable-plugin code_complexity --where 'cyclomatic_complexity >= 5' --sort cyclomatic_complexity -r
+```

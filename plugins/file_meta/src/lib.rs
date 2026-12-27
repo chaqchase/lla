@@ -113,19 +113,19 @@ impl FileMetadataPlugin {
     }
 
     fn format_timestamp(timestamp: SystemTime) -> String {
-        let datetime: chrono::DateTime<chrono::Local> = timestamp.into();
-        datetime.format("%Y-%m-%d %H:%M:%S").to_string()
+        jiff::ZonedDateTime::try_from(timestamp)
+            .map(|dt| dt.strftime("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|_| "-".into())
     }
 
     fn format_timestamp_value(value: &str) -> String {
         value
             .parse::<u64>()
             .ok()
-            .map(|seconds| {
-                Self::format_timestamp(
-                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
-                )
+            .and_then(|seconds| {
+                SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
             })
+            .map(Self::format_timestamp)
             .unwrap_or_else(|| value.to_string())
     }
 

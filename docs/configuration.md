@@ -3,6 +3,8 @@
 The global configuration is stored at `~/.config/lla/config.toml`. Command-line
 options override configuration values for one invocation.
 
+Reading settings never initializes a missing configuration. Use `lla init --default` to create it.
+
 ## Create and inspect the config
 
 ```bash

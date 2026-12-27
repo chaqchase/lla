@@ -15,7 +15,7 @@ const POSIX: &str = r#"# lla shell integration
 # j: jump to a bookmarked or recent folder
 j() {
     local dir
-    dir="$(command lla jump)" || return
+    dir="$(command lla jump "$@")" || return
     if [ -n "$dir" ] && [ -d "$dir" ]; then
         cd -- "$dir" || return
     fi
@@ -36,7 +36,7 @@ const FISH: &str = r#"# lla shell integration
 
 # j: jump to a bookmarked or recent folder
 function j
-    set -l dir (command lla jump)
+    set -l dir (command lla jump $argv)
     if test -n "$dir"; and test -d "$dir"
         cd -- $dir
     end
@@ -61,7 +61,7 @@ const POWERSHELL: &str = r#"# lla shell integration
 
 # j: jump to a bookmarked or recent folder
 function j {
-    $dir = & lla jump | Select-Object -First 1
+    $dir = & lla jump @args | Select-Object -First 1
     if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) {
         Set-Location -LiteralPath $dir
     }

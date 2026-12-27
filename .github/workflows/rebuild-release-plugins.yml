@@ -37,12 +37,15 @@ jobs:
         run: |
           set -euo pipefail
           source .github/scripts/release_helpers.sh
-          validate_semver_tag "$RELEASE_TAG"
+          if [[ "$(release_channel "$RELEASE_TAG")" != stable ]]; then
+            log_error "Use the next approved preview number instead of replacing preview archives"
+            exit 1
+          fi
           release_version="${RELEASE_TAG#v}"
           validate_release_versions "$release_version"
           validate_changelog_section "$release_version"
-          is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
-          if [[ "$is_draft" != "false" ]]; then
+          published="$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease --jq '(.isDraft == false and .isPrerelease == false)')"
+          if [[ "$published" != "true" ]]; then
             echo "Release $RELEASE_TAG must already be published" 1>&2
             exit 1
           fi
@@ -97,11 +100,7 @@ jobs:
 
       - name: Install pinned Zig build tools
         if: runner.os == 'Linux'
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install "ziglang==$ZIG_VERSION"
-          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked
+        run: bash .github/scripts/install_zig.sh "${{ matrix.target }}"
 
       - name: Build plugin archives
         shell: bash
@@ -123,17 +122,14 @@ jobs:
         shell: bash
         run: ./scripts/verify_plugins_v3.sh "dist/plugins-${{ matrix.os_label }}-${{ matrix.arch_label }}"
 
-      - name: Verify Windows plugin PE imports
-        if: matrix.os_label == 'windows'
+      - name: Verify archives for cross-built Linux plugins
+        if: matrix.os_label == 'linux' && matrix.arch_label != 'amd64'
+        run: python3 scripts/verify_plugin_archives.py "dist/plugins-linux-${{ matrix.arch_label }}"
+
+      - name: Verify Windows plugin architectures and imports
+        if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          Get-ChildItem "dist/plugins-windows-${{ matrix.arch_label }}" -Recurse -Filter *.dll | ForEach-Object {
-            $imports = (& llvm-readobj --coff-imports $_.FullName) -join "`n"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to inspect PE imports for '$($_.FullName)'" }
-            if ($imports -match '(?i)(VCRUNTIME|MSVCP)[0-9_]*\.dll') {
-              throw "Plugin '$($_.Name)' imports the redistributable MSVC runtime"
-            }
-          }
+        run: ./.github/scripts/smoke_test_windows.ps1 -Target "${{ matrix.target }}" -Plugins "dist/plugins-windows-${{ matrix.arch_label }}"
 
       - name: Confirm file_hash is native
         shell: bash

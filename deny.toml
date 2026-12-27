@@ -1,6 +1,5 @@
 # cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
-# CI runs `cargo deny check bans sources` (blocking) and
-# `cargo deny check advisories` (reported, not yet blocking; see ci.yml).
+# CI blocks on dependency bans, unknown sources and advisory failures.
 
 [graph]
 all-features = true

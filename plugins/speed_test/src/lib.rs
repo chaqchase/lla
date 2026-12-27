@@ -2,6 +2,7 @@ use colored::Colorize;
 use dialoguer::{Input, Select};
 use indicatif::{ProgressBar, ProgressStyle};
 use lla_plugin_sdk::{interface::proto, response, ActionArguments, Plugin};
+use lla_plugin_utils::http::LazyClient;
 use lla_plugin_utils::{
     config::PluginConfig,
     ui::components::{BoxComponent, BoxStyle, HelpFormatter, KeyValue, List, LlaDialoguerTheme},
@@ -83,16 +84,18 @@ impl PluginConfig for SpeedTestConfig {}
 
 pub struct SpeedTestPlugin {
     base: BasePlugin<SpeedTestConfig>,
-    http: Client,
+    http: LazyClient<Client>,
 }
 
 impl SpeedTestPlugin {
     pub fn new() -> Self {
         let plugin_name = env!("CARGO_PKG_NAME");
-        let client = Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = LazyClient::new(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|error| format!("Cannot initialize HTTP client: {error}"))
+        });
         let plugin = Self {
             base: BasePlugin::with_name(plugin_name),
             http: client,
@@ -124,6 +127,7 @@ impl SpeedTestPlugin {
     fn test_latency(&self, url: &str) -> Result<u64, String> {
         let start = Instant::now();
         self.http
+            .get()?
             .head(url)
             .header(header::ACCEPT_ENCODING, "identity")
             .send()
@@ -178,6 +182,7 @@ impl SpeedTestPlugin {
         let start = Instant::now();
         let mut response = self
             .http
+            .get()?
             .get(url)
             .header(header::ACCEPT_ENCODING, "identity")
             .send()
@@ -376,7 +381,9 @@ impl SpeedTestPlugin {
 
         // Save to history
         let result = SpeedTestResult {
-            timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            timestamp: jiff::ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string(),
             download_mbps: best_speed,
             latency_ms: test_latency,
             server: best_server,
@@ -430,7 +437,9 @@ impl SpeedTestPlugin {
                 );
 
                 let result = SpeedTestResult {
-                    timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    timestamp: jiff::ZonedDateTime::now()
+                        .strftime("%Y-%m-%d %H:%M:%S")
+                        .to_string(),
                     download_mbps: mbps,
                     latency_ms: latency,
                     server: name,

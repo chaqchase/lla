@@ -166,8 +166,13 @@ impl FileRemoverPlugin {
                 "moved to trash"
             }
         );
+        let mut targets = Vec::new();
         for &idx in &selections {
-            println!("  {} {}", "→".bright_red(), items[idx].bright_yellow());
+            let path = &entries[idx];
+            let original =
+                lla_plugin_utils::transfer::Identity::read(path).map_err(|e| e.to_string())?;
+            println!("  → {path:?}");
+            targets.push((path, original));
         }
 
         let confirmed = Confirm::with_theme(&theme)
@@ -189,13 +194,19 @@ impl FileRemoverPlugin {
         let mut error_count = 0;
         let trash = TrashStore::for_plugin_data();
 
-        for &idx in &selections {
-            let path = &entries[idx];
-            let result = if permanent {
-                remove_path(path).map(|_| None)
-            } else {
-                trash.put(path).map(Some)
-            };
+        for (path, original) in targets {
+            let result = lla_plugin_utils::transfer::journaled(
+                if permanent { "Purge" } else { "Trash" },
+                path,
+                || {
+                    original.validate(path).map_err(|e| e.to_string())?;
+                    if permanent {
+                        remove_path(path).map(|_| None)
+                    } else {
+                        trash.put(path).map(Some)
+                    }
+                },
+            );
             match result {
                 Ok(record) => {
                     println!(
@@ -237,6 +248,9 @@ impl FileRemoverPlugin {
             error_count.to_string().bright_red()
         );
 
+        if error_count > 0 {
+            return Err(format!("Failed to remove {error_count} items"));
+        }
         Ok(())
     }
 

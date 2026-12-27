@@ -1,0 +1,3 @@
+# Keep Bash shebangs and plugin manifests portable on Windows checkouts.
+*.sh text eol=lf
+*.toml text eol=lf

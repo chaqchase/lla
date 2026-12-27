@@ -308,7 +308,12 @@ impl FolderCleanerPlugin {
     fn quarantine_empty_action(args: &[String]) -> Result<(), String> {
         let days = args
             .first()
-            .and_then(|value| value.parse::<u64>().ok())
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| "Quarantine age must be a whole number of days".to_string())
+            })
+            .transpose()?
             .unwrap_or(30);
 
         if !Self::confirm(&format!(

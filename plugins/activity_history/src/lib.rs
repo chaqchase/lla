@@ -2,9 +2,9 @@ use lla_plugin_sdk::{
     interface::proto, manifest_action_infos, response, value, ActionArguments, ActionArgumentsExt,
     ActionError, DecoratedEntryExt, Plugin,
 };
+use lla_plugin_utils::git_history::{self, History, Mode};
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -21,34 +21,21 @@ struct ActivityInfo {
 struct ActivityHistoryPlugin;
 
 impl ActivityHistoryPlugin {
-    fn inspect_path(path: &Path) -> Option<ActivityInfo> {
-        let path = resolve_path(path)?;
-        let root = repository_root(&path)?.canonicalize().ok()?;
-        let relative = path.strip_prefix(&root).ok()?;
-        let mut command = Command::new("git");
-        command
-            .arg("-C")
-            .arg(&root)
-            .arg("log")
-            .arg("--format=%H%x1f%an%x1f%ct");
-        if path.is_file() {
-            command.arg("--follow");
+    fn activity(row: &History, now: u64) -> ActivityInfo {
+        ActivityInfo {
+            commits: row.commits,
+            timestamp: row.timestamp,
+            author: row.author.clone(),
+            commit: row.latest.clone(),
+            days_since: now.saturating_sub(row.timestamp) / 86_400,
         }
-        let output = command
-            .arg("--")
-            .arg(relative)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        parse_activity(&String::from_utf8_lossy(&output.stdout), now_timestamp())
     }
 
-    fn decorate(mut entry: proto::DecoratedEntry) -> proto::DecoratedEntry {
-        if let Some(info) = Self::inspect_path(Path::new(&entry.path)) {
+    fn decorate(
+        mut entry: proto::DecoratedEntry,
+        info: Option<ActivityInfo>,
+    ) -> proto::DecoratedEntry {
+        if let Some(info) = info {
             entry.insert_field(
                 "activity_commits",
                 value::integer(info.commits as i64),
@@ -77,7 +64,9 @@ impl ActivityHistoryPlugin {
                 format!("path does not exist: {}", path.display()),
             ));
         }
-        let info = Self::inspect_path(&path);
+        let info = git_history::load([path.as_path()], Mode::Activity)
+            .get(&path)
+            .map(|row| Self::activity(row, now_timestamp()));
         Ok(value::object([
             ("path".to_string(), value::path(path.to_string_lossy())),
             ("tracked".to_string(), value::boolean(info.is_some())),
@@ -108,7 +97,7 @@ impl ActivityHistoryPlugin {
 
 impl Plugin for ActivityHistoryPlugin {
     fn decorate_entry(&mut self, entry: proto::DecoratedEntry) -> proto::DecoratedEntry {
-        Self::decorate(entry)
+        self.decorate_batch(vec![entry], "timeline").pop().unwrap()
     }
 
     fn decorate_batch(
@@ -116,7 +105,17 @@ impl Plugin for ActivityHistoryPlugin {
         entries: Vec<proto::DecoratedEntry>,
         _format: &str,
     ) -> Vec<proto::DecoratedEntry> {
-        entries.into_iter().map(Self::decorate).collect()
+        let now = now_timestamp();
+        let stats = git_history::load(entries.iter().map(|e| Path::new(&e.path)), Mode::Activity);
+        entries
+            .into_iter()
+            .map(|entry| {
+                let info = stats
+                    .get(Path::new(&entry.path))
+                    .map(|row| Self::activity(row, now));
+                Self::decorate(entry, info)
+            })
+            .collect()
     }
 
     fn format_field(&mut self, entry: proto::DecoratedEntry, format: String) -> Option<String> {
@@ -160,54 +159,6 @@ impl Plugin for ActivityHistoryPlugin {
     }
 }
 
-fn resolve_path(path: &Path) -> Option<PathBuf> {
-    resolve_path_from(path, &std::env::current_dir().ok()?)
-}
-
-fn resolve_path_from(path: &Path, current_dir: &Path) -> Option<PathBuf> {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        current_dir.join(path)
-    };
-    path.canonicalize().ok()
-}
-
-fn repository_root(path: &Path) -> Option<PathBuf> {
-    let start = if path.is_dir() { path } else { path.parent()? };
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(start)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string()))
-}
-
-fn parse_activity(output: &str, now: u64) -> Option<ActivityInfo> {
-    let lines = output
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    let latest = lines.first()?;
-    let mut fields = latest.splitn(3, '\x1f');
-    let commit = fields.next()?.to_string();
-    let author = fields.next()?.to_string();
-    let timestamp = fields.next()?.parse::<u64>().ok()?;
-    Some(ActivityInfo {
-        commits: lines.len() as u64,
-        timestamp,
-        author,
-        commit,
-        days_since: now.saturating_sub(timestamp) / 86_400,
-    })
-}
-
 fn short_commit(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
@@ -225,29 +176,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_latest_activity_and_commit_count() {
-        let output = "abcdef123456789\x1fAda\x1f172800\n987654321\x1fLin\x1f86400\n";
-        let info = parse_activity(output, 345600).unwrap();
+    fn activity_preserves_latest_commit_and_age() {
+        let row = History {
+            commits: 2,
+            timestamp: 172800,
+            author: "Ada".into(),
+            latest: "abcdef123456789".into(),
+            ..Default::default()
+        };
+        let info = ActivityHistoryPlugin::activity(&row, 345600);
         assert_eq!(info.commits, 2);
         assert_eq!(info.author, "Ada");
         assert_eq!(info.days_since, 2);
         assert_eq!(short_commit(&info.commit), "abcdef1");
-    }
-
-    #[test]
-    fn rejects_empty_git_history() {
-        assert!(parse_activity("", 0).is_none());
-    }
-
-    #[test]
-    fn resolves_relative_paths_before_comparing_with_repository_root() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("tracked.txt");
-        std::fs::write(&file, "tracked").unwrap();
-
-        assert_eq!(
-            resolve_path_from(Path::new("tracked.txt"), root.path()),
-            file.canonicalize().ok()
-        );
     }
 }

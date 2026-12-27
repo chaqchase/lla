@@ -1,4 +1,4 @@
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -50,6 +50,9 @@ impl TrashStore {
         let metadata = fs::symlink_metadata(path)
             .map_err(|error| format!("Cannot trash '{}': {error}", path.display()))?;
         let original_path = absolute_path(path)?;
+        crate::transfer::check_paths(&original_path, &self.root).map_err(|error| {
+            format!("Refusing to transfer a trash store or its contents: {error}")
+        })?;
         if original_path == self.root || self.root.starts_with(&original_path) {
             return Err("Refusing to trash the trash store or one of its ancestors".to_string());
         }
@@ -63,19 +66,23 @@ impl TrashStore {
             .map_err(|error| format!("Failed to create trash storage: {error}"))?;
         fs::create_dir_all(self.records_dir())
             .map_err(|error| format!("Failed to create trash metadata storage: {error}"))?;
-        let deleted_at = Utc::now();
+        let deleted_at = Timestamp::now();
         let record = TrashRecord {
             id: id.clone(),
             original_path,
             stored_path: stored_path.clone(),
-            deleted_at: deleted_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            deleted_at_epoch: deleted_at.timestamp(),
+            deleted_at: deleted_at.strftime("%FT%TZ").to_string(),
+            deleted_at_epoch: deleted_at.as_second(),
             size: path_size(path).unwrap_or(metadata.len()),
             is_dir: metadata.is_dir(),
         };
         self.write_record(&record)?;
         if let Err(error) = move_path(path, &stored_path) {
-            let _ = fs::remove_file(self.record_path(&record.id));
+            // A failed cross-device source removal may leave the only
+            // complete copy in the store. Preserve its recovery record.
+            if !path_exists(&stored_path) {
+                let _ = fs::remove_file(self.record_path(&record.id));
+            }
             return Err(error);
         }
         Ok(record)
@@ -105,6 +112,14 @@ impl TrashStore {
                     entry.path().display()
                 )
             })?;
+            self.validate_record(
+                &record,
+                entry
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default(),
+            )?;
             records.push(record);
         }
         records.sort_by_key(|record| std::cmp::Reverse(record.deleted_at_epoch));
@@ -129,7 +144,11 @@ impl TrashStore {
     }
 
     pub fn empty_older_than(&self, days: u64) -> Result<usize, String> {
-        let cutoff = Utc::now().timestamp() - (days as i64).saturating_mul(86_400);
+        let cutoff = Timestamp::now().as_second().saturating_sub(
+            i64::try_from(days)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(86_400),
+        );
         let mut removed = 0;
         for record in self.list()? {
             if record.deleted_at_epoch > cutoff {
@@ -168,8 +187,24 @@ impl TrashStore {
     fn read_record(&self, id: &str) -> Result<TrashRecord, String> {
         let source = fs::read_to_string(self.record_path(id))
             .map_err(|error| format!("Trash record '{id}' was not found: {error}"))?;
-        serde_json::from_str(&source)
-            .map_err(|error| format!("Trash record '{id}' is invalid: {error}"))
+        let record = serde_json::from_str(&source)
+            .map_err(|error| format!("Trash record '{id}' is invalid: {error}"))?;
+        self.validate_record(&record, id)?;
+        Ok(record)
+    }
+
+    fn validate_record(&self, record: &TrashRecord, id: &str) -> Result<(), String> {
+        validate_id(id)?;
+        if record.id != id
+            || record.stored_path.parent() != Some(self.items_dir().as_path())
+            || !record
+                .stored_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{id}--")))
+        {
+            return Err(format!("Invalid stored path for record '{id}'"));
+        }
+        Ok(())
     }
 }
 
@@ -187,69 +222,13 @@ pub fn remove_path(path: &Path) -> Result<(), String> {
 }
 
 fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create '{}': {error}", parent.display()))?;
-    }
-    match fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(rename_error) => {
-            if let Err(copy_error) = copy_path(source, destination) {
-                if path_exists(destination) {
-                    let _ = remove_path(destination);
-                }
-                return Err(format!(
-                    "Failed to move '{}' to trash ({rename_error}); copy fallback failed: {copy_error}",
-                    source.display()
-                ));
-            }
-            if let Err(remove_error) = remove_path(source) {
-                let _ = remove_path(destination);
-                return Err(format!(
-                    "Copied '{}' to trash but could not remove the original: {remove_error}",
-                    source.display()
-                ));
-            }
-            Ok(())
-        }
-    }
-}
-
-fn copy_path(source: &Path, destination: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(source)?;
-    if metadata.file_type().is_symlink() {
-        let target_is_dir = fs::metadata(source)
-            .map(|target| target.is_dir())
-            .unwrap_or(false);
-        return copy_symlink(source, destination, target_is_dir);
-    }
-    if metadata.is_file() {
-        fs::copy(source, destination)?;
-        fs::set_permissions(destination, metadata.permissions())?;
-        return Ok(());
-    }
-    fs::create_dir(destination)?;
-    fs::set_permissions(destination, metadata.permissions())?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        copy_path(&entry.path(), &destination.join(entry.file_name()))?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn copy_symlink(source: &Path, destination: &Path, _is_dir: bool) -> io::Result<()> {
-    std::os::unix::fs::symlink(fs::read_link(source)?, destination)
-}
-
-#[cfg(windows)]
-fn copy_symlink(source: &Path, destination: &Path, is_dir: bool) -> io::Result<()> {
-    let target = fs::read_link(source)?;
-    if is_dir {
-        std::os::windows::fs::symlink_dir(target, destination)
-    } else {
-        std::os::windows::fs::symlink_file(target, destination)
-    }
+    crate::transfer::transfer(source, destination, crate::transfer::Mode::Move).map_err(|error| {
+        format!(
+            "Could not move '{}' to '{}': {error}",
+            source.display(),
+            destination.display()
+        )
+    })
 }
 
 fn path_size(path: &Path) -> io::Result<u64> {
@@ -304,7 +283,7 @@ fn path_exists(path: &Path) -> bool {
 fn make_id() -> String {
     format!(
         "{}-{}-{}",
-        Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+        Timestamp::now().strftime("%Y%m%dT%H%M%S%.3fZ"),
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     )

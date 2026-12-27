@@ -113,7 +113,9 @@ impl JwtPlugin {
             header,
             payload,
             signature,
-            timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            timestamp: jiff::ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string(),
         })
     }
 
@@ -140,15 +142,15 @@ impl JwtPlugin {
 
     fn check_expiration(&self, payload: &serde_json::Value) -> Option<(bool, String)> {
         if let Some(exp) = payload.get("exp").and_then(|v| v.as_i64()) {
-            let exp_time = chrono::DateTime::from_timestamp(exp, 0)?;
-            let now = chrono::Utc::now();
+            let exp_time = jiff::Timestamp::from_second(exp).ok()?;
+            let now = jiff::Timestamp::now();
             let is_expired = now > exp_time;
 
             let time_diff = if is_expired {
-                let duration = now.signed_duration_since(exp_time);
+                let duration = now.duration_since(exp_time);
                 format!("Expired {} ago", Self::format_duration(duration))
             } else {
-                let duration = exp_time.signed_duration_since(now);
+                let duration = exp_time.duration_since(now);
                 format!("Expires in {}", Self::format_duration(duration))
             };
 
@@ -158,17 +160,15 @@ impl JwtPlugin {
         }
     }
 
-    fn format_duration(duration: chrono::Duration) -> String {
-        let abs_duration = duration.abs();
-        if abs_duration.num_days() > 0 {
-            format!("{} days", abs_duration.num_days())
-        } else if abs_duration.num_hours() > 0 {
-            format!("{} hours", abs_duration.num_hours())
-        } else if abs_duration.num_minutes() > 0 {
-            format!("{} minutes", abs_duration.num_minutes())
-        } else {
-            format!("{} seconds", abs_duration.num_seconds())
-        }
+    fn format_duration(duration: jiff::SignedDuration) -> String {
+        let seconds = duration.as_secs().unsigned_abs();
+        let (unit, divisor) = match seconds {
+            86400.. => ("days", 86400),
+            3600.. => ("hours", 3600),
+            60.. => ("minutes", 60),
+            _ => ("seconds", 1),
+        };
+        format!("{} {}", seconds / divisor, unit)
     }
 
     fn format_json_pretty(&self, value: &serde_json::Value, indent: usize) -> String {

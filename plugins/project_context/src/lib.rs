@@ -64,60 +64,21 @@ pub struct ProjectContextPlugin {
 
 impl ProjectContextPlugin {
     fn find_root(path: &Path) -> Option<PathBuf> {
-        let start = if path.is_dir() { path } else { path.parent()? };
-        start
-            .ancestors()
-            .take(12)
-            .find(|candidate| has_project_marker(candidate))
-            .map(Path::to_path_buf)
+        lla_plugin_utils::project::nearest(path)
     }
 
     fn analyze(root: &Path) -> ProjectInfo {
         if let Some(info) = CACHE.read().get(root).cloned() {
             return info;
         }
-        let mut project_types = Vec::new();
-        let mut expected_locks = Vec::<(&str, Vec<&str>)>::new();
-        if root.join("Cargo.toml").is_file() {
-            project_types.push("rust".to_string());
-            expected_locks.push(("rust", vec!["Cargo.lock"]));
-        }
-        if root.join("package.json").is_file() {
-            project_types.push("node".to_string());
-            expected_locks.push((
-                "node",
-                vec![
-                    "package-lock.json",
-                    "yarn.lock",
-                    "pnpm-lock.yaml",
-                    "bun.lockb",
-                    "bun.lock",
-                ],
-            ));
-        }
-        if ["pyproject.toml", "requirements.txt", "setup.py", "Pipfile"]
-            .iter()
-            .any(|marker| root.join(marker).is_file())
-        {
-            project_types.push("python".to_string());
-            expected_locks.push((
-                "python",
-                vec!["uv.lock", "poetry.lock", "Pipfile.lock", "requirements.txt"],
-            ));
-        }
-        if root.join("go.mod").is_file() {
-            project_types.push("go".to_string());
-            expected_locks.push(("go", vec!["go.sum"]));
-        }
-
+        let project_types: Vec<_> = lla_plugin_utils::project::ecosystems(root)
+            .into_iter()
+            .map(String::from)
+            .collect();
         let mut lock_states = Vec::new();
         let mut issues = 0usize;
-        for (ecosystem, locks) in expected_locks {
-            let present = locks
-                .iter()
-                .filter(|lock| root.join(lock).is_file())
-                .copied()
-                .collect::<Vec<_>>();
+        for ecosystem in &project_types {
+            let present = lla_plugin_utils::project::lockfiles(root, ecosystem);
             match present.len() {
                 0 => {
                     issues += 1;
@@ -341,20 +302,6 @@ impl ProjectContextPlugin {
     }
 }
 
-fn has_project_marker(path: &Path) -> bool {
-    [
-        "Cargo.toml",
-        "package.json",
-        "pyproject.toml",
-        "requirements.txt",
-        "setup.py",
-        "Pipfile",
-        "go.mod",
-    ]
-    .iter()
-    .any(|marker| path.join(marker).is_file())
-}
-
 fn command_line(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(args)
@@ -534,6 +481,16 @@ fn project_fingerprint(root: &Path) -> String {
         "uv.lock",
         "poetry.lock",
         "go.mod",
+        "go.work",
+        "go.work.sum",
+        "pnpm-workspace.yaml",
+        "npm-shrinkwrap.json",
+        "Pipfile",
+        "Pipfile.lock",
+        "pdm.lock",
+        "pylock.toml",
+        "setup.py",
+        "bun.lockb",
         "go.sum",
         ".git/HEAD",
         ".git/index",

@@ -1,6 +1,6 @@
 use super::OrganizationStrategy;
 use crate::config::DateStrategyConfig;
-use chrono::{DateTime, Local, TimeZone};
+use jiff::ZonedDateTime;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,21 +15,15 @@ impl DateStrategy {
         Self { config }
     }
 
-    fn get_date_from_metadata(&self, path: &Path) -> Option<DateTime<Local>> {
-        path.metadata()
-            .ok()?
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|d| Local.timestamp_opt(d.as_secs() as i64, 0).single())?
+    fn get_date_from_metadata(&self, path: &Path) -> Option<ZonedDateTime> {
+        ZonedDateTime::try_from(path.metadata().ok()?.modified().ok()?).ok()
     }
 
-    fn format_date_path(&self, date: DateTime<Local>) -> PathBuf {
+    fn format_date_path(&self, date: ZonedDateTime) -> PathBuf {
         let path_str = match self.config.group_by.as_str() {
-            "year" => date.format("%Y").to_string(),
-            "day" => date.format("%Y/%m/%d").to_string(),
-            _ => date.format("%Y/%m").to_string(),
+            "year" => date.strftime("%Y").to_string(),
+            "day" => date.strftime("%Y/%m/%d").to_string(),
+            _ => date.strftime("%Y/%m").to_string(),
         };
         PathBuf::from(path_str)
     }
@@ -65,26 +59,5 @@ impl OrganizationStrategy for DateStrategy {
         }
 
         Ok(moves)
-    }
-
-    fn execute_moves(&self, moves: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
-        for (source, target) in moves {
-            if let Some(parent) = target.parent() {
-                if !parent.exists() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create directory: {}", e))?;
-                }
-            }
-
-            fs::rename(&source, &target).map_err(|e| {
-                format!(
-                    "Failed to move '{}' to '{}': {}",
-                    source.display(),
-                    target.display(),
-                    e
-                )
-            })?;
-        }
-        Ok(())
     }
 }

@@ -2,6 +2,16 @@
 
 A code analysis plugin for `lla` that performs real-time complexity analysis of source code.
 
+## Filter and sort source files
+
+```bash
+lla --enable-plugin code_complexity --where 'cyclomatic_complexity >= 10' --sort cyclomatic_complexity -r --json
+```
+
+The integer `cyclomatic_complexity` field is available alongside the original
+`complexity_metrics` TOML string. The estimate counts branches and loops on
+supported source files. Files without a score sort last.
+
 ## Features
 
 - **Multi-Metric Analysis**

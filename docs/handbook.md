@@ -436,6 +436,8 @@ lla upgrade
 lla upgrade --help
 ```
 
+The upgrader follows the running build's channel. Use `--channel preview` to opt
+in or `--channel stable` to return. An exact `--version` pin is a separate option.
 The upgrader reuses the official installation logic, verifies the release
 `SHA256SUMS`, and atomically replaces the selected `lla` executable. Plugin
 packages are managed separately through `lla install`, `lla update`, and
@@ -587,15 +589,18 @@ human, JSON, NDJSON, or CSV form.
 ### Install the official prebuilt bundle
 
 ```bash
-lla install --prebuilt
+lla plugin search hash
+lla install --prebuilt file_hash
+lla install --prebuilt            # interactively choose packages
+lla install --prebuilt --all      # explicitly install the entire bundle
 ```
 
-`--prebuilt` is the default install mode. The installer resolves the latest
-GitHub release for the host OS and architecture, downloads the plugin archive,
-verifies its release checksum when the release publishes `SHA256SUMS`, verifies
-each package, prompts for WASM grants where necessary, and lets the user choose
-packages. Official releases are expected to publish `SHA256SUMS`; the installer
-warns explicitly if a third-party/older release has no archive checksum.
+`--prebuilt` is the default install mode. Stable builds use the latest stable
+bundle. Preview builds use the bundle matching their exact tag.
+The installer downloads the plugin archive for the host OS and architecture,
+verifies the release checksum and the selected packages, and prompts for new
+WASM grants where necessary. Unattended installation requires explicit names
+or `--all` for all sources.
 
 ### Install from local source
 
@@ -604,8 +609,9 @@ lla install --dir /absolute/path/to/my_plugin
 ```
 
 The installer searches the supplied tree for plugin crates, builds selected
-plugins, creates package directories and checksum inventories, verifies the
-runtime contract, and records source metadata for future updates.
+plugins, creates package directories and checksum inventories, and records
+source metadata for future updates. Run `lla plugin doctor` to exercise the
+runtime contract.
 
 ### Install from Git
 
@@ -637,15 +643,14 @@ lla clean
 - `plugin info` prints identity, runtime, API range, formats, fields, and
   permissions.
 - `plugin permissions` prints only the permission declaration.
-- `plugin doctor` verifies packages and runtime contracts.
-- `update [name]` rebuilds source-installed plugins using recorded metadata.
+- `plugin doctor` loads plugins to verify runtime contracts. Use `info` and
+  `permissions` for read-only package inspection.
+- `update [name]` rebuilds source installations and refreshes prebuilt packages.
+- `plugin remove NAME` removes a managed package and grants, preserving user data.
 - `clean` quarantines invalid plugin packages rather than blindly loading them.
 
-`lla` 0.6 has no dedicated uninstall command. Disable a valid plugin with
-`lla use` before removing its package directory from `plugins_dir`. `lla clean`
-is a repair command for invalid packages, not an uninstaller. Prebuilt plugins
-are not rebuilt by `lla update`; rerun `lla install --prebuilt` to refresh the
-official bundle.
+After removal check reported shortcuts or enabled entries. A failed package
+update restores the previous files and grants.
 
 Enable or disable a plugin for one listing without changing configuration:
 
@@ -655,6 +660,10 @@ lla --disable-plugin my_plugin
 ```
 
 ### Use listing fields
+
+Use `lla plugin fields` to find filterable and sortable fields. The
+[plugin guide](plugins/README.md#try-a-plugin-and-query-its-fields) covers
+typed comparisons, repeated `--where` and qualified field names.
 
 Enabled plugins can append their formatted summary in default and long views.
 Long and table formatters can also select a declared field explicitly:
@@ -1129,11 +1138,11 @@ Every emitted typed value must match its declaration. If a plugin emits only a
 string display value, the host attempts conversion using the declared type;
 explicit typed values through `insert_field` are safer.
 
-`sortable` and `filterable` are declarations only in API v3: current listing
-sort and filter logic does not consume plugin fields. Long/table column
-selection reads a field's string display value from `custom_fields`; a missing
-value renders `-`. Field keys are global bare names, not plugin-namespaced, and
-collision resolution is not a supported contract, so choose distinctive names.
+`sortable` allows `--sort` on the field and `filterable` allows `--where`.
+The host resolves the declared type before comparing values. Use
+`plugin.field` in a query if several enabled plugins use the same field name.
+Long and table columns display the string value from `custom_fields`, with
+`-` for a missing value.
 
 ### Actions
 
@@ -1451,6 +1460,11 @@ Valid scopes are:
 Request the narrowest scope that supports the behavior. `delete:quarantine` is
 accepted by manifest validation, but API v3 does not map it to a WASM preopen;
 do not depend on it for Component Model filesystem access.
+
+WASM components receive metadata-only selections through the entry message.
+The host can mount directories read-only or read/write. It rejects a write-only
+or delete-only request with `wasm-unsupported-grant` when satisfying that
+request would require granting additional access. Existing grants stay unchanged.
 
 ### Network and host capabilities
 
@@ -1904,15 +1918,18 @@ Cargo packages use one version and one Git tag.
 
 ### Preparation
 
-Maintainers add release notes under `## [Unreleased]`, then run the Prepare
-Release workflow or:
+Keep release notes under `## [Unreleased]`. After approval, use **Prepare
+Release** with the version for the selected channel. The workflow checks
+workspace and plugin versions and refreshes `Cargo.lock`. Stable preparation
+opens a release PR. Merging it with the `release` label tags the merge commit.
+Preview preparation creates an isolated `preview/vX.Y.Z-preview.N` branch.
+Start **Release** on that branch with the exact `release_tag` and `preview_sha`.
+The preview tag is created only after all required checks pass.
 
-```bash
-RELEASE_VERSION=0.6.1 .github/scripts/prepare_release.sh
-```
-
-Preparation updates workspace/internal/plugin versions, `Cargo.lock`, and the
-changelog, then opens a conventional release PR in the automated workflow.
+Stable versions such as `0.9.4` promote the notes to a dated section. A separately
+approved preview such as `0.9.4-preview.3` preserves those notes for stable and
+publishes a GitHub prerelease with 24 assets. It leaves Latest unchanged and
+skips the registry and Linux packages. Stable releases have 36 assets.
 
 ### Gates and artifacts
 
@@ -1923,19 +1940,19 @@ quality gates, and builds:
   builds explicitly enable `wasm-plugins`, so supported x86_64 and ARM64
   artifacts include WASM while Linux i686 does not;
 - standalone Windows AMD64/ARM64 executables with the static MSVC runtime and
-  matching `.zip` archives containing native DLLs and WASM components;
+  matching `.zip` archives containing native DLLs;
 - a native NetBSD amd64 CLI binary built with default features, with native
   plugin loading enabled and Wasmtime omitted;
 - static musl amd64/arm64 binaries with the plugin runtime;
 - platform plugin `.tar.gz` and `.zip` archives;
-- Linux OS packages;
+- Linux OS packages for stable releases;
 - themes;
 - final `SHA256SUMS`.
 
 GNU artifacts enforce the documented glibc baseline. Musl artifacts must be
 static and pass Alpine smoke tests, including plugin runtime behavior.
 
-### Crate publication order
+### Stable crate publication order
 
 ```text
 lla_plugin_interface
@@ -1952,8 +1969,8 @@ lla
 The workflow waits for each dependency to become visible on crates.io before
 publishing the next. GitHub release publication happens only after validation,
 artifact verification, and crate publication succeed. A failed release can be
-resumed with workflow dispatch and the existing tag; already-published valid
-state is skipped safely.
+resumed from `main` using the existing tag and the original merged PR number.
+The workflow checks already published versions before continuing.
 
 See [`docs/maintainers/releasing.md`](maintainers/releasing.md) for the concise
 operator checklist.

@@ -1,7 +1,7 @@
-use crate::commands::args::{Args, UpgradeCommand};
+use crate::commands::args::{Args, InstallSelection, UpgradeCommand};
 use crate::error::{LlaError, Result};
-use crate::theme::color_value_to_color;
-use crate::utils::color::{get_theme, ColorState};
+use crate::theme::{palette, report};
+use crate::utils::color::ColorState;
 use colored::{Color, Colorize};
 use console::Term;
 #[cfg(feature = "dynamic-plugins")]
@@ -9,12 +9,10 @@ use dialoguer::Confirm;
 use dialoguer::MultiSelect;
 use flate2::read::GzDecoder;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use lla_plugin_interface::manifest::{PluginManifest, PluginRuntime};
 #[cfg(feature = "dynamic-plugins")]
-use lla_plugin_interface::{
-    manifest::{PluginManifest, PluginRuntime},
-    PLUGIN_API_VERSION,
-};
-use lla_plugin_utils::ui::components::{BoxComponent, BoxStyle, LlaDialoguerTheme};
+use lla_plugin_interface::PLUGIN_API_VERSION;
+use lla_plugin_utils::ui::components::{BoxComponent, BoxStyle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -31,7 +29,9 @@ use ureq::{Agent, AgentBuilder, Error as UreqError, Request};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
-const GITHUB_REPOSITORY: &str = "chaqchase/lla";
+mod releases;
+pub(crate) use releases::ReleaseRequest;
+
 const PREBUILT_USER_AGENT: &str = concat!("lla/", env!("CARGO_PKG_VERSION"), " prebuilt-installer");
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +43,8 @@ struct GithubAsset {
 #[derive(Debug, Clone, Deserialize)]
 struct GithubRelease {
     tag_name: String,
+    draft: bool,
+    prerelease: bool,
     assets: Vec<GithubAsset>,
 }
 
@@ -61,11 +63,66 @@ struct HostTarget {
     library_extension: &'static str,
 }
 
+pub(crate) fn has_prebuilt_plugins() -> bool {
+    HostTarget::detect().is_ok()
+}
+
+impl InstallSelection {
+    pub fn check_terminal(&self) -> Result<()> {
+        if matches!(self, Self::Interactive)
+            && !(std::io::stdout().is_terminal()
+                && std::io::stdin().is_terminal()
+                && std::io::stderr().is_terminal())
+        {
+            return Err(LlaError::Plugin(
+                "Unattended installation requires a plugin name or --all. Pass the name after the install source.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn choose<T: Clone>(
+        &self,
+        plugins: &[T],
+        name: impl Fn(&T) -> String,
+    ) -> Result<Option<Vec<T>>> {
+        match self {
+            Self::Interactive => {
+                self.check_terminal()?;
+                Ok(None)
+            }
+            Self::All => Ok(Some(plugins.to_vec())),
+            Self::Named(names) => {
+                let mut selected = Vec::new();
+                for requested in names {
+                    let mut found = plugins.iter().filter(|p| name(p) == *requested);
+                    let plugin = found.next().ok_or_else(|| {
+                        LlaError::Plugin(format!(
+                            "Plugin '{requested}' was not found in the selected source"
+                        ))
+                    })?;
+                    if found.next().is_some() {
+                        return Err(LlaError::Plugin(format!(
+                            "Multiple packages named '{requested}' in the selected source"
+                        )));
+                    }
+                    if !selected.iter().any(|item| name(item) == *requested) {
+                        selected.push(plugin.clone());
+                    }
+                }
+                Ok(Some(selected))
+            }
+        }
+    }
+}
+
 impl HostTarget {
     fn detect() -> Result<Self> {
-        use std::env::consts::{ARCH, OS};
+        Self::for_platform(std::env::consts::OS, std::env::consts::ARCH)
+    }
 
-        match (OS, ARCH) {
+    fn for_platform(os: &str, arch: &str) -> Result<Self> {
+        match (os, arch) {
             ("macos", "x86_64") => Ok(Self {
                 os_label: "macos",
                 arch_label: "amd64",
@@ -102,8 +159,7 @@ impl HostTarget {
                 library_extension: "dll",
             }),
             _ => Err(LlaError::Plugin(format!(
-                "Unsupported platform for prebuilt plugins: {}-{}",
-                OS, ARCH
+                "Unsupported platform for prebuilt plugins: {os}-{arch}. Build trusted plugin sources with 'lla install --dir' or 'lla install --git'."
             ))),
         }
     }
@@ -260,27 +316,23 @@ impl<'a> InstallerUi<'a> {
     }
 
     fn accent_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.directory)
+        palette::current().accent.colored()
     }
 
     fn success_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.executable)
+        palette::current().success.colored()
     }
 
     fn error_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.permission_exec)
+        palette::current().danger.colored()
     }
 
     fn info_color(&self) -> Color {
-        let theme = get_theme();
-        color_value_to_color(&theme.colors.date)
+        palette::current().info.colored()
     }
 
     fn muted_color(&self) -> Color {
-        Color::BrightBlack
+        palette::current().muted.colored()
     }
 
     fn format_size(bytes: u64) -> String {
@@ -528,7 +580,9 @@ impl PluginMetadata {
         source: PluginSource,
         repository_name: Option<String>,
     ) -> Self {
-        let now = chrono::Local::now().to_rfc3339();
+        let now = jiff::ZonedDateTime::now()
+            .strftime("%FT%T%.f%:z")
+            .to_string();
         Self {
             name,
             version,
@@ -539,8 +593,11 @@ impl PluginMetadata {
         }
     }
 
+    #[cfg(feature = "dynamic-plugins")]
     fn update_timestamp(&mut self) {
-        self.last_updated = chrono::Local::now().to_rfc3339();
+        self.last_updated = jiff::ZonedDateTime::now()
+            .strftime("%FT%T%.f%:z")
+            .to_string();
     }
 }
 
@@ -643,6 +700,7 @@ impl InstallSummary {
 
 pub struct PluginInstaller {
     plugins_dir: PathBuf,
+    selection: InstallSelection,
     color_state: ColorState,
     no_progress: bool,
 }
@@ -656,12 +714,7 @@ pub fn upgrade_cli(args: &Args, options: &UpgradeCommand) -> Result<()> {
     let target = CliBinaryTarget::detect()?;
     let install_path = determine_install_path(options)?;
 
-    let requested_version = options.version.as_deref().unwrap_or("latest").to_string();
-    let normalized_version = options
-        .version
-        .as_ref()
-        .map(|value| normalize_release_tag(value));
-
+    let requested_version = options.release.label();
     let install_path_display = install_path.display().to_string();
 
     let env_lines = [
@@ -691,12 +744,9 @@ pub fn upgrade_cli(args: &Args, options: &UpgradeCommand) -> Result<()> {
         .render();
     ui.write_stdout(env_box);
 
-    let release_message = match normalized_version.as_deref() {
-        Some(tag) => format!("Fetching release {}", tag),
-        None => "Fetching latest release".to_string(),
-    };
-    let release_spinner = installer.create_status_spinner(&release_message);
-    let release = PluginInstaller::fetch_release(normalized_version.as_deref()).map_err(|err| {
+    let release_spinner =
+        installer.create_status_spinner(&format!("Fetching {requested_version} release"));
+    let release = PluginInstaller::fetch_release(&options.release).map_err(|err| {
         ui.complete_progress_standalone(
             &release_spinner,
             StatusKind::Error,
@@ -795,15 +845,6 @@ fn determine_install_path(options: &UpgradeCommand) -> Result<PathBuf> {
     })
 }
 
-fn normalize_release_tag(tag: &str) -> String {
-    let trimmed = tag.trim();
-    if trimmed.starts_with('v') || trimmed.is_empty() {
-        trimmed.to_string()
-    } else {
-        format!("v{}", trimmed)
-    }
-}
-
 fn verify_cli_checksum(
     installer: &PluginInstaller,
     agent: &Agent,
@@ -844,17 +885,19 @@ fn verify_cli_checksum(
 /// an optional `*` binary marker and optional `sha256:` hash prefix). The
 /// filename column must match exactly.
 fn parse_checksum_manifest(content: &str, asset_name: &str) -> Option<String> {
-    content.lines().find_map(|line| {
+    let mut matches = content.lines().filter_map(|line| {
         let mut parts = line.split_whitespace();
         let checksum = parts.next()?;
         let name = parts.next()?;
-        if parts.next().is_some() || name.trim_start_matches('*') != asset_name {
-            return None;
-        }
-        let checksum = checksum.rsplit(':').next().unwrap_or(checksum);
-        (checksum.len() == 64 && checksum.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| checksum.to_string())
-    })
+        (parts.next().is_none() && name.strip_prefix('*').unwrap_or(name) == asset_name)
+            .then_some(checksum)
+    });
+    let checksum = matches.next()?;
+    let checksum = checksum.strip_prefix("sha256:").unwrap_or(checksum);
+    (matches.next().is_none()
+        && checksum.len() == 64
+        && checksum.bytes().all(|c| c.is_ascii_hexdigit()))
+    .then(|| checksum.to_string())
 }
 
 fn install_cli_binary(
@@ -1043,6 +1086,10 @@ impl PluginInstaller {
 
         PluginInstaller {
             plugins_dir: plugins_dir.to_path_buf(),
+            selection: match &args.command {
+                Some(crate::commands::args::Command::Install(_, selection)) => selection.clone(),
+                _ => InstallSelection::Interactive,
+            },
             color_state: ColorState::new(args),
             no_progress,
         }
@@ -1063,8 +1110,7 @@ impl PluginInstaller {
         }
         crate::plugin::ensure_wasm_runtime_available(&manifest.plugin.name)?;
         let path = crate::plugin::grants::GrantStore::path(&self.plugins_dir);
-        let mut grants =
-            crate::plugin::grants::GrantStore::load(&path).map_err(LlaError::Plugin)?;
+        let grants = crate::plugin::grants::GrantStore::load(&path).map_err(LlaError::Plugin)?;
         let expanded = grants.expanded_permissions(manifest);
         if expanded.is_empty() && grants.approves(manifest) {
             return Ok(());
@@ -1105,21 +1151,27 @@ impl PluginInstaller {
                 manifest.plugin.name
             )));
         }
-        grants.record(manifest);
-        grants.save(&path).map_err(LlaError::Plugin)
+        Ok(())
     }
 
     fn truncate_desc(desc: &str, max: usize) -> String {
         if desc.len() <= max {
             desc.to_string()
         } else if max > 1 {
-            format!("{}…", &desc[..max - 1])
+            format!("{}…", desc.chars().take(max - 1).collect::<String>())
         } else {
             String::new()
         }
     }
 
     fn get_plugin_version(&self, plugin_dir: &Path) -> Result<String> {
+        let path = plugin_dir.join("plugin.toml");
+        if path.is_file() {
+            return Ok(PluginManifest::from_path(&path)
+                .map_err(LlaError::Plugin)?
+                .plugin
+                .version);
+        }
         let cargo_toml_path = plugin_dir.join("Cargo.toml");
         let contents = fs::read_to_string(&cargo_toml_path)
             .map_err(|e| LlaError::Plugin(format!("Failed to read Cargo.toml: {}", e)))?;
@@ -1163,6 +1215,7 @@ impl PluginInstaller {
             .map_err(|e| LlaError::Plugin(format!("Failed to parse metadata.toml: {}", e)))
     }
 
+    #[cfg(feature = "dynamic-plugins")]
     fn save_metadata_store(&self, store: &MetadataStore) -> Result<()> {
         let metadata_path = self.plugins_dir.join("metadata.toml");
         fs::create_dir_all(&self.plugins_dir)?;
@@ -1170,12 +1223,25 @@ impl PluginInstaller {
         let toml_string = toml::to_string_pretty(store)
             .map_err(|e| LlaError::Plugin(format!("Failed to serialize metadata: {}", e)))?;
 
-        fs::write(&metadata_path, toml_string)
-            .map_err(|e| LlaError::Plugin(format!("Failed to write metadata.toml: {}", e)))
+        let mut temp = tempfile::NamedTempFile::new_in(&self.plugins_dir)?;
+        temp.write_all(toml_string.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&metadata_path)
+            .map_err(|e| LlaError::Plugin(format!("Failed to write metadata.toml: {}", e)))?;
+        Ok(())
     }
 
-    fn update_plugin_metadata(&self, plugin_name: &str, metadata: PluginMetadata) -> Result<()> {
+    #[cfg(feature = "dynamic-plugins")]
+    fn update_plugin_metadata(
+        &self,
+        plugin_name: &str,
+        mut metadata: PluginMetadata,
+    ) -> Result<()> {
         let mut store = self.load_metadata_store()?;
+        if let Some(prior) = store.plugins.get(plugin_name) {
+            metadata.installed_at.clone_from(&prior.installed_at);
+            metadata.update_timestamp();
+        }
         store.plugins.insert(plugin_name.to_string(), metadata);
         self.save_metadata_store(&store)
     }
@@ -1275,29 +1341,15 @@ impl PluginInstaller {
         }
     }
 
-    fn fetch_release(tag: Option<&str>) -> Result<GithubRelease> {
+    fn fetch_release(request: &ReleaseRequest) -> Result<GithubRelease> {
         let agent = Self::github_agent();
-        let url = match tag {
-            Some(tag) => format!(
-                "https://api.github.com/repos/{}/releases/tags/{}",
-                GITHUB_REPOSITORY, tag
-            ),
-            None => format!(
-                "https://api.github.com/repos/{}/releases/latest",
-                GITHUB_REPOSITORY
-            ),
-        };
-
-        let response = Self::github_request(&agent, &url)
+        let response = Self::github_request(&agent, &request.url())
             .call()
             .map_err(|err| Self::map_http_error("Failed to fetch release metadata", err))?;
 
-        let body = response
-            .into_string()
-            .map_err(|err| LlaError::Plugin(format!("Failed to read release response: {}", err)))?;
-
-        serde_json::from_str::<GithubRelease>(&body)
-            .map_err(|err| LlaError::Plugin(format!("Failed to parse release metadata: {}", err)))
+        // The preview index includes up to 100 releases with their asset lists.
+        let reader = std::io::BufReader::new(response.into_reader().take(32 * 1024 * 1024));
+        request.resolve(reader, env!("CARGO_PKG_VERSION"))
     }
 
     /// Fetches the release's SHA-256 for `asset_name`. Fails closed: a release
@@ -1329,7 +1381,7 @@ impl PluginInstaller {
 
         parse_checksum_manifest(&content, asset_name).ok_or_else(|| {
             LlaError::Plugin(format!(
-                "SHA256SUMS for release {} has no entry for '{}'; refusing to install unverified asset",
+                "SHA256SUMS for release {} requires one valid checksum for '{}'; refusing to install unverified asset",
                 release.tag_name, asset_name
             ))
         })
@@ -1573,10 +1625,17 @@ impl PluginInstaller {
                     LlaError::Plugin(format!("Failed to read zip entry: {}", err))
                 })?;
 
-                let mut out_path = destination.to_path_buf();
-                out_path.push(entry.mangled_name());
+                let relative = entry.enclosed_name().ok_or_else(|| {
+                    LlaError::Plugin(format!("Invalid plugin archive path at entry {index}"))
+                })?;
+                if entry.is_symlink() {
+                    return Err(LlaError::Plugin(format!(
+                        "Unexpected symlink in plugin archive at entry {index}"
+                    )));
+                }
+                let out_path = destination.join(relative);
 
-                if entry.name().ends_with('/') {
+                if entry.is_dir() {
                     fs::create_dir_all(&out_path)?;
                     continue;
                 }
@@ -1585,7 +1644,7 @@ impl PluginInstaller {
                     fs::create_dir_all(parent)?;
                 }
 
-                let mut outfile = fs::File::create(&out_path)?;
+                let mut outfile = fs::File::create_new(&out_path)?;
                 std::io::copy(&mut entry, &mut outfile)?;
 
                 #[cfg(unix)]
@@ -1639,6 +1698,8 @@ impl PluginInstaller {
             let manifest = PluginManifest::from_path(&manifest_path).map_err(LlaError::Plugin)?;
             if manifest.plugin.runtime == PluginRuntime::WasmComponent {
                 crate::plugin::ensure_wasm_runtime_available(&manifest.plugin.name)?;
+            } else {
+                crate::plugin::catalog::ensure_native_runtime()?;
             }
             if !manifest.supports_host_api(PLUGIN_API_VERSION) {
                 return Err(LlaError::Plugin(format!(
@@ -1673,7 +1734,7 @@ impl PluginInstaller {
 
     #[cfg(feature = "dynamic-plugins")]
     fn verify_plugin_package(entrypoint: &Path) -> Result<()> {
-        crate::plugin::package::verify_package_checksums(entrypoint)
+        crate::plugin::package::verify_read_only(entrypoint)
             .and_then(|present| {
                 present
                     .then_some(())
@@ -1689,16 +1750,18 @@ impl PluginInstaller {
         ))
     }
 
-    fn select_prebuilt_plugins(&self, plugins: &[PrebuiltPlugin]) -> Result<Vec<PrebuiltPlugin>> {
+    fn select_prebuilt_plugins(
+        &self,
+        plugins: &[PrebuiltPlugin],
+        selection: &InstallSelection,
+    ) -> Result<Vec<PrebuiltPlugin>> {
+        if let Some(chosen) = selection.choose(plugins, |p| p.name.clone())? {
+            return Ok(chosen);
+        }
         if plugins.is_empty() {
             return Err(LlaError::Plugin("No plugins found in archive".to_string()));
         }
-
         let ui = self.ui();
-
-        if !std::io::stdout().is_terminal() {
-            return Ok(plugins.to_vec());
-        }
 
         let max_name_width = plugins.iter().map(|p| p.name.len()).max().unwrap_or(0);
         let max_ver_width = plugins
@@ -1716,7 +1779,7 @@ impl PluginInstaller {
         let fixed_cols = 8 + max_name_width + 2 + max_ver_width + 2 + 1 + 2;
         let desc_budget = tw.saturating_sub(fixed_cols);
 
-        let theme = LlaDialoguerTheme::default();
+        let theme = report::dialog();
         let items: Vec<String> = plugins
             .iter()
             .map(|plugin| {
@@ -1757,49 +1820,12 @@ impl PluginInstaller {
         checksum: Option<&str>,
         progress: Option<&ProgressBar>,
     ) -> Result<()> {
-        #[cfg(not(feature = "dynamic-plugins"))]
-        let _ = progress;
-
-        fs::create_dir_all(&self.plugins_dir)?;
-
-        let file_name = plugin.path.file_name().ok_or_else(|| {
-            LlaError::Plugin(format!("Plugin {} has an invalid file name", plugin.name))
-        })?;
-
-        let manifest_source = plugin.path.parent().map(|dir| dir.join("plugin.toml"));
-        #[cfg(feature = "dynamic-plugins")]
-        if let Some(path) = manifest_source.as_ref().filter(|path| path.is_file()) {
-            let manifest = PluginManifest::from_path(path).map_err(LlaError::Plugin)?;
-            self.ensure_wasm_permissions(&manifest, progress)?;
-        }
-        let is_v3_package = manifest_source.as_ref().is_some_and(|path| path.is_file());
-        let package_dir = self.plugins_dir.join(&plugin.name);
-        let destination = if is_v3_package {
-            fs::create_dir_all(&package_dir)?;
-            package_dir.join(file_name)
-        } else {
-            self.plugins_dir.join(file_name)
-        };
-        fs::copy(&plugin.path, &destination).map_err(|err| {
-            LlaError::Plugin(format!(
-                "Failed to copy plugin {} to {:?}: {}",
-                plugin.name, destination, err
-            ))
-        })?;
-
-        if let Some(manifest_source) = manifest_source.filter(|path| path.is_file()) {
-            fs::copy(&manifest_source, package_dir.join("plugin.toml")).map_err(|err| {
-                LlaError::Plugin(format!(
-                    "Failed to install manifest for {}: {}",
-                    plugin.name, err
-                ))
-            })?;
-            let checksums_source = manifest_source.with_file_name("checksums.toml");
-            if checksums_source.is_file() {
-                fs::copy(checksums_source, package_dir.join("checksums.toml"))?;
-            }
-        }
-
+        let stage = plugin
+            .path
+            .parent()
+            .ok_or_else(|| LlaError::Plugin("Missing package directory".into()))?;
+        let manifest =
+            PluginManifest::from_path(&stage.join("plugin.toml")).map_err(LlaError::Plugin)?;
         let metadata = PluginMetadata::new(
             plugin.name.clone(),
             plugin.version.clone(),
@@ -1811,12 +1837,107 @@ impl PluginInstaller {
             None,
         );
 
-        self.update_plugin_metadata(&plugin.name, metadata)
+        self.activate(&manifest, stage, metadata, progress)
+    }
+
+    #[cfg(feature = "dynamic-plugins")]
+    fn activate(
+        &self,
+        manifest: &PluginManifest,
+        stage: &Path,
+        metadata: PluginMetadata,
+        progress: Option<&ProgressBar>,
+    ) -> Result<()> {
+        if metadata.name != manifest.plugin.name || metadata.version != manifest.plugin.version {
+            return Err(LlaError::Plugin(
+                "Plugin name or version changed during installation".into(),
+            ));
+        }
+        crate::plugin::install::recover(&self.plugins_dir)?;
+        self.ensure_wasm_permissions(manifest, progress)?;
+        crate::plugin::install::switch(&self.plugins_dir, manifest, Some(stage), || {
+            if manifest.plugin.runtime == PluginRuntime::WasmComponent {
+                // Persist the current scope even after a reduction. A later
+                // expansion must be approved again.
+                use crate::plugin::grants::GrantStore;
+                let path = GrantStore::path(&self.plugins_dir);
+                let mut grants = GrantStore::load(&path).map_err(LlaError::Plugin)?;
+                grants.record(manifest);
+                grants.save(&path).map_err(LlaError::Plugin)?;
+            }
+            self.update_plugin_metadata(&manifest.plugin.name, metadata)
+        })
+    }
+
+    #[cfg(not(feature = "dynamic-plugins"))]
+    fn activate(
+        &self,
+        _manifest: &PluginManifest,
+        _stage: &Path,
+        _metadata: PluginMetadata,
+        _progress: Option<&ProgressBar>,
+    ) -> Result<()> {
+        Err(LlaError::Plugin(
+            crate::plugin::DYNAMIC_PLUGINS_UNAVAILABLE.into(),
+        ))
+    }
+
+    #[cfg(feature = "dynamic-plugins")]
+    pub fn remove_plugin(&self, name: &str, config: &crate::config::Config) -> Result<()> {
+        use crate::plugin::grants::GrantStore;
+        crate::plugin::install::recover(&self.plugins_dir)?;
+        if !self.load_metadata_store()?.plugins.contains_key(name) {
+            return Err(LlaError::Plugin(format!("'{name}' is not managed in {}. Remove system packages through their package manager.",self.plugins_dir.display())));
+        }
+        let manifest =
+            crate::plugin::catalog::inspect(std::slice::from_ref(&self.plugins_dir), name)?;
+        crate::plugin::install::switch(&self.plugins_dir, &manifest, None, || {
+            let mut store = self.load_metadata_store()?;
+            store.plugins.remove(name);
+            self.save_metadata_store(&store)?;
+            let grants_path = GrantStore::path(&self.plugins_dir);
+            let mut grants = GrantStore::load(&grants_path).map_err(LlaError::Plugin)?;
+            if grants.plugins.remove(&manifest.plugin.id).is_some() {
+                grants.save(&grants_path).map_err(LlaError::Plugin)?;
+            }
+            Ok(())
+        })?;
+        println!("Removed {name}. Plugin settings and user data were retained.");
+        if config
+            .enabled_plugins
+            .iter()
+            .any(|n| config.resolve_plugin_alias(n) == name)
+        {
+            eprintln!(
+                "'{name}' is still enabled in your configuration. Remove it from enabled_plugins."
+            );
+        }
+        for (shortcut, command) in &config.shortcuts {
+            if config.resolve_plugin_alias(&command.plugin_name) == name {
+                eprintln!("Shortcut '{shortcut}' references '{name}'. Use 'lla shortcut remove {shortcut}' to remove it.");
+            }
+        }
+        for (alias, target) in &config.plugin_aliases {
+            if target == name {
+                eprintln!("Alias '{alias}' references '{name}'. Remove it from plugin_aliases if no longer needed.");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "dynamic-plugins"))]
+    pub fn remove_plugin(&self, _name: &str, _config: &crate::config::Config) -> Result<()> {
+        Err(LlaError::Plugin(
+            crate::plugin::DYNAMIC_PLUGINS_UNAVAILABLE.into(),
+        ))
     }
 
     fn select_plugins(&self, plugin_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        if !std::io::stdout().is_terminal() {
-            return Ok(plugin_dirs.to_vec());
+        if let Some(chosen) = self
+            .selection
+            .choose(plugin_dirs, |p| Self::source_name(p))?
+        {
+            return Ok(chosen);
         }
 
         let ui = self.ui();
@@ -1824,7 +1945,7 @@ impl PluginInstaller {
         let plugins_info: Vec<(String, String)> = plugin_dirs
             .iter()
             .map(|p| {
-                let name = Self::get_display_name(p);
+                let name = Self::source_name(p);
                 let version = self
                     .get_plugin_version(p)
                     .unwrap_or_else(|_| "unknown".to_string());
@@ -1845,7 +1966,7 @@ impl PluginInstaller {
 
         ui.section("Select Plugins");
 
-        let theme = LlaDialoguerTheme::default();
+        let theme = report::dialog();
         let plugin_names: Vec<String> = plugins_info
             .iter()
             .map(|(name, version)| {
@@ -1876,12 +1997,17 @@ impl PluginInstaller {
     }
 
     pub fn install_from_prebuilt(&self) -> Result<()> {
+        self.install_prebuilt_selection(&self.selection)
+    }
+
+    fn install_prebuilt_selection(&self, selection: &InstallSelection) -> Result<()> {
+        selection.check_terminal()?;
         let ui = self.ui();
         ui.banner("Prebuilt Plugin Installation");
 
         let host = HostTarget::detect()?;
         let agent = Self::github_agent();
-        let release = Self::fetch_release(None)?;
+        let release = Self::fetch_release(&ReleaseRequest::plugins(env!("CARGO_PKG_VERSION")))?;
 
         let asset_candidates = host.asset_candidates();
         let asset = release
@@ -1989,11 +2115,45 @@ impl PluginInstaller {
         );
 
         let mut plugins = Vec::new();
+        let mut summary = InstallSummary::default();
         for path in plugin_paths {
-            plugins.push(Self::load_prebuilt_plugin(&path)?);
+            // Only the selected packages can affect a named installation.
+            // A host without Wasmtime can still use the interactive native list.
+            let dir = path.parent().expect("collected package file");
+            let name = PluginManifest::from_path(&dir.join("plugin.toml"))
+                .map(|m| m.plugin.name)
+                .unwrap_or_else(|_| Self::get_display_name(dir));
+            if let InstallSelection::Named(names) = selection {
+                if !names.contains(&name) {
+                    continue;
+                }
+            }
+            match Self::load_prebuilt_plugin(&path) {
+                Ok(plugin) => plugins.push(plugin),
+                Err(err) if matches!(selection, InstallSelection::Interactive) => {
+                    eprintln!("Skipping unavailable plugin '{name}': {err}");
+                }
+                Err(err) => summary.add_failure(name, err.to_string()),
+            }
         }
-
-        let selected_plugins = self.select_prebuilt_plugins(&plugins)?;
+        let selected_plugins = if let InstallSelection::Named(names) = selection {
+            let mut selected = Vec::new();
+            for name in names {
+                if summary.failed.iter().any(|(n, _)| n == name)
+                    || selected.iter().any(|p: &PrebuiltPlugin| p.name == *name)
+                {
+                    continue;
+                }
+                let one = InstallSelection::Named(vec![name.clone()]);
+                match self.select_prebuilt_plugins(&plugins, &one) {
+                    Ok(items) => selected.extend(items),
+                    Err(error) => summary.add_failure(name.clone(), error.to_string()),
+                }
+            }
+            selected
+        } else {
+            self.select_prebuilt_plugins(&plugins, selection)?
+        };
         let selected_count = selected_plugins.len();
         ui.blank_line();
         ui.print_status(
@@ -2008,8 +2168,6 @@ impl PluginInstaller {
                 }
             ),
         );
-
-        let mut summary = InstallSummary::default();
 
         for plugin in selected_plugins.into_iter() {
             let spinner = if self.no_progress {
@@ -2096,7 +2254,9 @@ impl PluginInstaller {
                 matches!(metadata.source, PluginSource::Prebuilt { .. }).then_some(name.as_str())
             })
             .collect::<std::collections::HashSet<_>>();
-        let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let timestamp = jiff::ZonedDateTime::now()
+            .strftime("%Y%m%d-%H%M%S")
+            .to_string();
         let backup_dir = self.plugins_dir.join(".legacy").join(timestamp);
         let mut backups = Vec::<(PathBuf, PathBuf)>::new();
         let mut unmatched = Vec::new();
@@ -2137,7 +2297,11 @@ impl PluginInstaller {
             }
         }
 
-        match self.install_from_prebuilt() {
+        let names = official.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        if names.is_empty() {
+            return Err(LlaError::Plugin("No official plugins to migrate".into()));
+        }
+        match self.install_prebuilt_selection(&InstallSelection::Named(names)) {
             Ok(()) => {
                 println!(
                     "Migrated {} official plugin artifact(s); legacy files are preserved in {}",
@@ -2376,6 +2540,14 @@ impl PluginInstaller {
         Ok(None)
     }
 
+    fn source_name(path: &Path) -> String {
+        #[cfg(feature = "dynamic-plugins")]
+        if let Ok(manifest) = PluginManifest::from_path(&path.join("plugin.toml")) {
+            return manifest.plugin.name;
+        }
+        Self::get_display_name(path)
+    }
+
     fn get_display_name(path: &Path) -> String {
         path.file_name()
             .and_then(|n| n.to_str())
@@ -2384,145 +2556,62 @@ impl PluginInstaller {
     }
 
     fn find_plugin_directories(&self, root_dir: &Path) -> Result<Vec<PathBuf>> {
-        let ui = self.ui();
-        let mut plugin_dirs = Vec::new();
-        let mut found_plugins = Vec::new();
-
-        let workspace_cargo = root_dir.join("Cargo.toml");
-        if workspace_cargo.exists() {
-            if let Ok(contents) = fs::read_to_string(&workspace_cargo) {
-                if contents.contains("[workspace]") {
-                    for entry in WalkDir::new(root_dir)
-                        .follow_links(true)
-                        .min_depth(1)
-                        .max_depth(3)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                    {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            let cargo_toml = path.join("Cargo.toml");
-                            if cargo_toml.exists() {
-                                if let Ok(contents) = fs::read_to_string(&cargo_toml) {
-                                    if contents.contains("lla_plugin_interface")
-                                        || contents.contains("lla_plugin_sdk")
-                                    {
-                                        let name = Self::get_display_name(path);
-                                        if name != "lla_plugin_interface" {
-                                            if let Ok(version) = self.get_plugin_version(path) {
-                                                found_plugins
-                                                    .push(format!("{} v{}", name, version));
-                                                plugin_dirs.push(path.to_path_buf());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !found_plugins.is_empty() {
-                        let list = found_plugins.join(", ");
-                        ui.print_status(
-                            StatusKind::Info,
-                            format!("Found plugins: {}", ui.muted_text(&list)),
-                        );
-                        return Ok(plugin_dirs);
-                    }
-                }
-            }
+        if root_dir.join("Cargo.toml").is_file() && root_dir.join("plugin.toml").is_file() {
+            return Ok(vec![root_dir.to_path_buf()]);
         }
-
-        for entry in WalkDir::new(root_dir)
-            .follow_links(true)
-            .min_depth(0)
+        let mut dirs = Vec::new();
+        let plugins = root_dir.join("plugins");
+        let root = if plugins.is_dir() {
+            plugins.as_path()
+        } else {
+            root_dir
+        };
+        for entry in WalkDir::new(root)
+            .follow_links(false)
             .max_depth(5)
             .into_iter()
-            .filter_map(|e| e.ok())
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || !matches!(
+                        e.file_name().to_str(),
+                        Some("target" | ".git" | "node_modules")
+                    )
+            })
         {
+            let entry =
+                entry.map_err(|e| LlaError::Plugin(format!("Cannot list plugin sources: {e}")))?;
             let path = entry.path();
-            if path.is_dir() {
-                let cargo_toml = path.join("Cargo.toml");
-                if cargo_toml.exists() {
-                    if let Ok(contents) = fs::read_to_string(&cargo_toml) {
-                        if contents.contains("lla_plugin_interface")
-                            || contents.contains("lla_plugin_sdk")
-                        {
-                            let name = Self::get_display_name(path);
-                            if name != "lla_plugin_interface" {
-                                if let Ok(version) = self.get_plugin_version(path) {
-                                    found_plugins.push(format!("{} v{}", name, version));
-                                    plugin_dirs.push(path.to_path_buf());
-                                }
-                            }
-                        }
-                    }
-                }
+            if entry.file_type().is_dir()
+                && path.join("Cargo.toml").is_file()
+                && path.join("plugin.toml").is_file()
+            {
+                dirs.push(path.to_owned());
             }
         }
-
-        if !found_plugins.is_empty() {
-            let list = found_plugins.join(", ");
-            ui.print_status(
-                StatusKind::Info,
-                format!("Found plugins: {}", ui.muted_text(&list)),
-            );
-        }
-
-        Ok(plugin_dirs)
-    }
-
-    fn find_plugin_files(&self, target_dir: &Path, plugin_name: &str) -> Result<Vec<PathBuf>> {
-        let mut plugin_files = Vec::new();
-        if let Ok(entries) = target_dir.read_dir() {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-
-                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let is_plugin = match std::env::consts::OS {
-                    "macos" => file_name.contains(plugin_name) && file_name.ends_with(".dylib"),
-                    "linux" => file_name.contains(plugin_name) && file_name.ends_with(".so"),
-                    "windows" => file_name.contains(plugin_name) && file_name.ends_with(".dll"),
-                    _ => false,
-                };
-
-                if is_plugin {
-                    plugin_files.push(path);
-                }
-            }
-        }
-        Ok(plugin_files)
+        dirs.sort();
+        Ok(dirs)
     }
 
     fn build_and_install_plugin(
         &self,
         plugin_dir: &Path,
         pb: Option<&ProgressBar>,
-        _base_progress: Option<u64>,
+        metadata: PluginMetadata,
     ) -> Result<()> {
         let manifest_source = plugin_dir.join("plugin.toml");
-        #[cfg(feature = "dynamic-plugins")]
-        let manifest = manifest_source
-            .is_file()
-            .then(|| PluginManifest::from_path(&manifest_source).map_err(LlaError::Plugin))
-            .transpose()?;
-        #[cfg(feature = "dynamic-plugins")]
-        let wasm_component = manifest
-            .as_ref()
-            .is_some_and(|manifest| manifest.plugin.runtime == PluginRuntime::WasmComponent);
-        #[cfg(not(feature = "dynamic-plugins"))]
-        let wasm_component = false;
-        #[cfg(feature = "dynamic-plugins")]
-        let plugin_name = manifest
-            .as_ref()
-            .map(|manifest| manifest.plugin.name.clone())
-            .unwrap_or_else(|| Self::get_display_name(plugin_dir));
-        #[cfg(not(feature = "dynamic-plugins"))]
-        let plugin_name = Self::get_display_name(plugin_dir);
+        let manifest = PluginManifest::from_path(&manifest_source).map_err(LlaError::Plugin)?;
+        let wasm_component = manifest.plugin.runtime == PluginRuntime::WasmComponent;
+        let plugin_name = manifest.plugin.name.clone();
+        if plugin_name != metadata.name {
+            return Err(LlaError::Plugin(format!(
+                "Expected package '{}', found '{plugin_name}'",
+                metadata.name
+            )));
+        }
         if wasm_component {
             crate::plugin::ensure_wasm_runtime_available(&plugin_name)?;
+        } else {
+            crate::plugin::catalog::ensure_native_runtime()?;
         }
         let package_name = self.get_plugin_package_name(plugin_dir)?;
 
@@ -2662,57 +2751,33 @@ impl PluginInstaller {
         } else {
             build_dir.join("target").join("release")
         };
-        #[cfg(feature = "dynamic-plugins")]
-        let plugin_files = if let Some(manifest) = manifest.as_ref().filter(|_| wasm_component) {
-            let entrypoint = target_dir.join(&manifest.plugin.entrypoint);
-            if entrypoint.is_file() {
-                vec![entrypoint]
-            } else {
-                return Err(LlaError::Plugin(format!(
-                    "WASM build did not produce manifest entrypoint {}",
-                    entrypoint.display()
-                )));
-            }
-        } else {
-            self.find_plugin_files(&target_dir, &package_name.replace('-', "_"))?
-        };
-        #[cfg(not(feature = "dynamic-plugins"))]
-        let plugin_files = self.find_plugin_files(&target_dir, &package_name.replace('-', "_"))?;
-
-        if plugin_files.is_empty() {
-            return Err(LlaError::Plugin(format!(
-                "No plugin files found for '{}'",
-                plugin_name
-            )));
-        }
-
         if let Some(pb) = pb {
             pb.set_message(ui.progress_message("Installing", &plugin_name));
         }
-
-        fs::create_dir_all(&self.plugins_dir)?;
-        let destination_dir = if manifest_source.is_file() {
-            #[cfg(feature = "dynamic-plugins")]
-            {
-                let manifest = manifest.as_ref().expect("manifest was parsed above");
-                self.ensure_wasm_permissions(manifest, pb)?;
-            }
-            let destination = self.plugins_dir.join(&plugin_name);
-            fs::create_dir_all(&destination)?;
-            fs::copy(&manifest_source, destination.join("plugin.toml"))?;
-            destination
+        let entrypoint = if wasm_component {
+            target_dir.join(&manifest.plugin.entrypoint)
         } else {
-            self.plugins_dir.clone()
+            target_dir.join(format!(
+                "{}{}{}",
+                std::env::consts::DLL_PREFIX,
+                package_name.replace('-', "_"),
+                std::env::consts::DLL_SUFFIX
+            ))
         };
-
-        for plugin_file in plugin_files.iter() {
-            let dest_path = destination_dir.join(plugin_file.file_name().unwrap());
-            fs::copy(plugin_file, &dest_path)?;
+        if !entrypoint.is_file() {
+            return Err(LlaError::Plugin(format!(
+                "Missing build artifact {}",
+                entrypoint.display()
+            )));
         }
-
-        if manifest_source.is_file() {
-            Self::write_package_checksums(&destination_dir)?;
-        }
+        let stage = tempfile::tempdir()?;
+        fs::copy(&manifest_source, stage.path().join("plugin.toml"))?;
+        fs::copy(
+            &entrypoint,
+            stage.path().join(entrypoint.file_name().unwrap()),
+        )?;
+        Self::write_package_checksums(stage.path())?;
+        self.activate(&manifest, stage.path(), metadata, pb)?;
 
         // When progress bar is provided, leave it active for the caller to complete
         // with appropriate status. When no progress bar, print success directly.
@@ -2760,120 +2825,35 @@ impl PluginInstaller {
             ),
         );
 
-        for plugin_dir in selected_plugins.iter() {
-            #[cfg(feature = "dynamic-plugins")]
-            let manifest = plugin_dir
-                .join("plugin.toml")
-                .is_file()
-                .then(|| PluginManifest::from_path(&plugin_dir.join("plugin.toml")))
-                .transpose()
-                .map_err(LlaError::Plugin)?;
-            #[cfg(feature = "dynamic-plugins")]
-            let plugin_name = manifest
-                .as_ref()
-                .map(|manifest| manifest.plugin.name.clone())
-                .unwrap_or_else(|| Self::get_display_name(plugin_dir));
-            #[cfg(not(feature = "dynamic-plugins"))]
-            let plugin_name = Self::get_display_name(plugin_dir);
-            let spinner = if self.no_progress {
-                None
+        for plugin_dir in &selected_plugins {
+            let name = Self::source_name(plugin_dir);
+            let version = self.get_plugin_version(plugin_dir)?;
+            let metadata = if let Some((repo_name, url)) = repo_info {
+                PluginMetadata::new(
+                    name.clone(),
+                    version.clone(),
+                    PluginSource::Git { url: url.into() },
+                    Some(repo_name.into()),
+                )
             } else {
-                let initial = ui.progress_message("Building", &plugin_name);
-                Some(self.create_build_progress(&initial))
+                PluginMetadata::new(
+                    name.clone(),
+                    version.clone(),
+                    PluginSource::Local {
+                        directory: plugin_dir.canonicalize()?.to_string_lossy().into_owned(),
+                    },
+                    None,
+                )
             };
-
-            match self.build_and_install_plugin(plugin_dir, spinner.as_ref(), None) {
-                Ok(_) => {
-                    #[cfg(feature = "dynamic-plugins")]
-                    let version = manifest
-                        .as_ref()
-                        .map(|manifest| manifest.plugin.version.clone())
-                        .unwrap_or(self.get_plugin_version(plugin_dir)?);
-                    #[cfg(not(feature = "dynamic-plugins"))]
-                    let version = self.get_plugin_version(plugin_dir)?;
-                    let metadata = if let Some((repo_name, url)) = repo_info {
-                        PluginMetadata::new(
-                            plugin_name.clone(),
-                            version.clone(),
-                            PluginSource::Git {
-                                url: url.to_string(),
-                            },
-                            Some(repo_name.to_string()),
-                        )
-                    } else {
-                        let canonical_path = plugin_dir.canonicalize().map_err(|e| {
-                            LlaError::Plugin(format!("Failed to resolve plugin path: {}", e))
-                        })?;
-                        PluginMetadata::new(
-                            plugin_name.clone(),
-                            version.clone(),
-                            PluginSource::Local {
-                                directory: canonical_path.to_string_lossy().into_owned(),
-                            },
-                            None,
-                        )
-                    };
-
-                    if let Err(e) = self.update_plugin_metadata(&plugin_name, metadata) {
-                        let error_text = format!("metadata error: {}", e);
-                        summary.add_failure(plugin_name.clone(), error_text.clone());
-                        if let Some(ref pb) = spinner {
-                            let msg = format!(
-                                "{} {}",
-                                ui.highlight_text(&plugin_name),
-                                ui.error_text("metadata update failed")
-                            );
-                            ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                        } else {
-                            ui.print_status(
-                                StatusKind::Error,
-                                format!(
-                                    "{} {}",
-                                    ui.highlight_text(&plugin_name),
-                                    ui.error_text("metadata update failed")
-                                ),
-                            );
-                        }
-                    } else {
-                        summary.add_success(plugin_name.clone(), version.clone());
-                        if let Some(ref pb) = spinner {
-                            let msg = format!(
-                                "Installed {}",
-                                ui.name_with_version(&plugin_name, &version)
-                            );
-                            ui.complete_progress_standalone(pb, StatusKind::Success, msg);
-                        } else {
-                            ui.print_status(
-                                StatusKind::Success,
-                                format!(
-                                    "Installed {}",
-                                    ui.name_with_version(&plugin_name, &version)
-                                ),
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    let error_text = e.to_string();
-                    summary.add_failure(plugin_name.clone(), error_text.clone());
-                    if let Some(ref pb) = spinner {
-                        let msg = format!(
-                            "{} {}",
-                            ui.highlight_text(&plugin_name),
-                            ui.error_text("build failed")
-                        );
-                        ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                    } else {
-                        ui.print_status(
-                            StatusKind::Error,
-                            format!(
-                                "{} {}",
-                                ui.highlight_text(&plugin_name),
-                                ui.error_text("build failed")
-                            ),
-                        );
-                    }
-                }
+            let spinner = (!self.no_progress)
+                .then(|| self.create_build_progress(&ui.progress_message("Building", &name)));
+            let result = self.build_and_install_plugin(plugin_dir, spinner.as_ref(), metadata);
+            if let Some(pb) = &spinner {
+                ui.complete_progress(pb);
+            }
+            match result {
+                Ok(()) => summary.add_success(name, version),
+                Err(error) => summary.add_failure(name, error.to_string()),
             }
         }
 
@@ -2891,377 +2871,215 @@ impl PluginInstaller {
         }
     }
 
-    pub fn update_plugins(&self, plugin_name: Option<&str>) -> Result<()> {
-        let store = self.load_metadata_store()?;
-        if store.plugins.is_empty() {
-            return Err(LlaError::Plugin(
-                "No plugins are currently installed".to_string(),
-            ));
-        }
-
-        let plugins: Vec<_> = if let Some(name) = plugin_name {
-            store.plugins.iter().filter(|(n, _)| *n == name).collect()
-        } else {
-            store.plugins.iter().collect()
+    fn update_source(&self, name: &str, metadata: &PluginMetadata) -> Result<String> {
+        let temp;
+        let plugin_dir = match &metadata.source {
+            PluginSource::Git { url } => {
+                temp = tempfile::tempdir()?;
+                let output = Command::new("git")
+                    .args(["clone", "--quiet", "--", url, "."])
+                    .current_dir(&temp)
+                    .stdin(std::process::Stdio::null())
+                    .output()?;
+                if !output.status.success() {
+                    return Err(LlaError::Plugin("Failed to clone plugin repository".into()));
+                }
+                let dirs = self.find_plugin_directories(temp.path())?;
+                InstallSelection::Named(vec![name.into()])
+                    .choose(&dirs, |dir| Self::source_name(dir))?
+                    .and_then(|mut found| found.pop())
+                    .ok_or_else(|| {
+                        LlaError::Plugin(format!("Plugin '{name}' not found in repository"))
+                    })?
+            }
+            PluginSource::Local { directory } => PathBuf::from(directory),
+            PluginSource::Prebuilt { .. } => {
+                unreachable!("Prebuilt updates are grouped by archive")
+            }
         };
+        let mut updated = metadata.clone();
+        updated.version = self.get_plugin_version(&plugin_dir)?;
+        let version = updated.version.clone();
+        self.build_and_install_plugin(&plugin_dir, None, updated)?;
+        Ok(version)
+    }
 
+    pub fn update_plugins(&self, plugin_name: Option<&str>) -> Result<()> {
+        #[cfg(feature = "dynamic-plugins")]
+        crate::plugin::install::recover(&self.plugins_dir)?;
+        let store = self.load_metadata_store()?;
+        let mut plugins = store
+            .plugins
+            .iter()
+            .filter(|(name, _)| plugin_name.is_none_or(|p| name.as_str() == p))
+            .collect::<Vec<_>>();
+        plugins.sort_by_key(|(name, _)| *name);
         if plugins.is_empty() {
-            return Err(LlaError::Plugin(format!(
-                "Plugin '{}' not found",
-                plugin_name.unwrap_or_default()
+            return Err(LlaError::Plugin(plugin_name.map_or_else(
+                || "No plugins are currently installed".into(),
+                |name| format!("Plugin '{name}' not found"),
             )));
         }
-
-        let ui = self.ui();
-        let plugin_count = plugins.len();
-
-        let header_content = format!(
-            "  Checking {} {} for updates.",
-            plugin_count,
-            if plugin_count == 1 {
-                "plugin"
-            } else {
-                "plugins"
+        let mut prebuilt = Vec::new();
+        let mut failures = Vec::new();
+        for (name, metadata) in plugins {
+            if matches!(metadata.source, PluginSource::Prebuilt { .. }) {
+                prebuilt.push(name.clone());
+                continue;
             }
-        );
-        let header = BoxComponent::new(header_content)
-            .style(BoxStyle::Rounded)
-            .title(ui.accent_text("Plugin Update"))
-            .padding(1)
-            .render();
-        ui.write_stdout(header);
-
-        // Track results for summary
-        let mut updated: Vec<(String, String, String)> = Vec::new(); // (name, old, new)
-        let mut up_to_date: Vec<(String, String)> = Vec::new(); // (name, version)
-        let mut failed: Vec<(String, String)> = Vec::new(); // (name, error)
-        let mut prebuilt: Vec<String> = Vec::new();
-
-        for (name, metadata) in plugins.into_iter() {
-            let plugin_label = ui.highlight_text(name);
-
-            let spinner = if self.no_progress {
-                None
-            } else {
-                let initial = ui.progress_message("Updating", name);
-                Some(self.create_build_progress(&initial))
-            };
-
-            match &metadata.source {
-                PluginSource::Git { url } => {
-                    let temp_dir = match tempfile::tempdir() {
-                        Ok(dir) => dir,
-                        Err(e) => {
-                            let err_msg = format!("temp directory error: {}", e);
-                            if let Some(ref pb) = spinner {
-                                let msg = format!("{} {}", plugin_label, ui.error_text(&err_msg));
-                                ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                            } else {
-                                ui.print_status(
-                                    StatusKind::Error,
-                                    format!("{} {}", plugin_label, ui.error_text(&err_msg)),
-                                );
-                            }
-                            failed.push((name.clone(), err_msg));
-                            continue;
-                        }
-                    };
-
-                    let output = Command::new("git")
-                        .args(["clone", "--quiet", "--", url])
-                        .current_dir(&temp_dir)
-                        .output()?;
-
-                    if !output.status.success() {
-                        let err_msg = "Failed to clone repository".to_string();
-                        if let Some(ref pb) = spinner {
-                            let msg = format!("{} {}", plugin_label, ui.error_text(&err_msg));
-                            ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                        } else {
-                            ui.print_status(
-                                StatusKind::Error,
-                                format!("{} {}", plugin_label, ui.error_text(&err_msg)),
-                            );
-                        }
-                        failed.push((name.clone(), err_msg));
-                        continue;
-                    }
-
-                    let repo_name = url
-                        .split('/')
-                        .next_back()
-                        .map(|n| n.trim_end_matches(".git"))
-                        .unwrap_or(name);
-
-                    let repo_dir = temp_dir.path().join(repo_name);
-                    let plugin_dirs = self.find_plugin_directories(&repo_dir)?;
-
-                    let Some(plugin_dir) = plugin_dirs.iter().find(|dir| {
-                        dir.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| n == name)
-                            .unwrap_or(false)
-                    }) else {
-                        let err_msg = "Plugin not found in repository".to_string();
-                        if let Some(ref pb) = spinner {
-                            let msg = format!("{} {}", plugin_label, ui.error_text(&err_msg));
-                            ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                        } else {
-                            ui.print_status(
-                                StatusKind::Error,
-                                format!("{} {}", plugin_label, ui.error_text(&err_msg)),
-                            );
-                        }
-                        failed.push((name.clone(), err_msg));
-                        continue;
-                    };
-
-                    match self.build_and_install_plugin(plugin_dir, spinner.as_ref(), None) {
-                        Ok(_) => {
-                            let new_version = self.get_plugin_version(plugin_dir)?;
-                            let mut updated_metadata = metadata.clone();
-
-                            let (kind, message) = if new_version != metadata.version {
-                                updated.push((
-                                    name.clone(),
-                                    metadata.version.clone(),
-                                    new_version.clone(),
-                                ));
-                                (
-                                    StatusKind::Success,
-                                    format!(
-                                        "{} {}",
-                                        plugin_label,
-                                        ui.muted_text(&format!(
-                                            "{} → {}",
-                                            metadata.version, new_version
-                                        ))
-                                    ),
-                                )
-                            } else {
-                                up_to_date.push((name.clone(), new_version.clone()));
-                                (
-                                    StatusKind::Info,
-                                    format!(
-                                        "{} {}",
-                                        plugin_label,
-                                        ui.muted_text(&format!("already at v{}", new_version))
-                                    ),
-                                )
-                            };
-
-                            updated_metadata.version = new_version;
-                            updated_metadata.update_timestamp();
-                            self.update_plugin_metadata(name, updated_metadata)?;
-
-                            if let Some(ref pb) = spinner {
-                                ui.complete_progress_standalone(pb, kind, message);
-                            } else {
-                                ui.print_status(kind, message);
-                            }
-                        }
-                        Err(e) => {
-                            let err_msg = e.to_string();
-                            if let Some(ref pb) = spinner {
-                                let msg = format!("{} {}", plugin_label, ui.error_text(&err_msg));
-                                ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                            } else {
-                                ui.print_status(
-                                    StatusKind::Error,
-                                    format!("{} {}", plugin_label, ui.error_text(&err_msg)),
-                                );
-                            }
-                            failed.push((name.clone(), err_msg));
-                        }
-                    }
-                }
-                PluginSource::Local { directory } => {
-                    let source_dir = PathBuf::from(directory);
-
-                    if !source_dir.exists() {
-                        let err_msg = "Source directory not found".to_string();
-                        if let Some(ref pb) = spinner {
-                            let msg = format!("{} {}", plugin_label, ui.error_text(&err_msg));
-                            ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                        } else {
-                            ui.print_status(
-                                StatusKind::Error,
-                                format!("{} {}", plugin_label, ui.error_text(&err_msg)),
-                            );
-                        }
-                        failed.push((name.clone(), err_msg));
-                        continue;
-                    }
-
-                    match self.build_and_install_plugin(&source_dir, spinner.as_ref(), None) {
-                        Ok(_) => {
-                            let new_version = self.get_plugin_version(&source_dir)?;
-                            let mut updated_metadata = metadata.clone();
-
-                            let (kind, message) = if new_version != metadata.version {
-                                updated.push((
-                                    name.clone(),
-                                    metadata.version.clone(),
-                                    new_version.clone(),
-                                ));
-                                (
-                                    StatusKind::Success,
-                                    format!(
-                                        "{} {}",
-                                        plugin_label,
-                                        ui.muted_text(&format!(
-                                            "{} → {}",
-                                            metadata.version, new_version
-                                        ))
-                                    ),
-                                )
-                            } else {
-                                up_to_date.push((name.clone(), new_version.clone()));
-                                (
-                                    StatusKind::Info,
-                                    format!(
-                                        "{} {}",
-                                        plugin_label,
-                                        ui.muted_text(&format!("already at v{}", new_version))
-                                    ),
-                                )
-                            };
-
-                            updated_metadata.version = new_version;
-                            updated_metadata.update_timestamp();
-                            self.update_plugin_metadata(name, updated_metadata)?;
-
-                            if let Some(ref pb) = spinner {
-                                ui.complete_progress_standalone(pb, kind, message);
-                            } else {
-                                ui.print_status(kind, message);
-                            }
-                        }
-                        Err(e) => {
-                            let err_msg = e.to_string();
-                            if let Some(ref pb) = spinner {
-                                let msg = format!("{} {}", plugin_label, ui.error_text(&err_msg));
-                                ui.complete_progress_standalone(pb, StatusKind::Error, msg);
-                            } else {
-                                ui.print_status(
-                                    StatusKind::Error,
-                                    format!("{} {}", plugin_label, ui.error_text(&err_msg)),
-                                );
-                            }
-                            failed.push((name.clone(), err_msg));
-                        }
-                    }
-                }
-                PluginSource::Prebuilt { .. } => {
-                    let msg = format!(
-                        "{} {}",
-                        plugin_label,
-                        ui.muted_text("prebuilt · run `lla install --prebuilt` to refresh")
-                    );
-                    if let Some(ref pb) = spinner {
-                        ui.complete_progress_standalone(pb, StatusKind::Info, msg);
-                    } else {
-                        ui.print_status(StatusKind::Info, msg);
-                    }
-                    prebuilt.push(name.clone());
-                }
+            match self.update_source(name, metadata) {
+                Ok(version) => println!("{name}  v{} → v{version}", metadata.version),
+                Err(error) => failures.push(format!("{name}: {error}")),
             }
         }
-
-        // Render update summary
-        let mut summary_lines: Vec<String> = Vec::new();
-
-        if !updated.is_empty() {
-            summary_lines.push(format!(
-                "  {} {}",
-                ui.stylize("●", ui.success_color(), true),
-                ui.stylize(
-                    &format!("Updated ({})", updated.len()),
-                    ui.success_color(),
-                    true,
-                )
-            ));
-            summary_lines.push(String::new());
-            for (name, old_ver, new_ver) in &updated {
-                summary_lines.push(format!(
-                    "      {}  {}",
-                    ui.accent_text(name),
-                    ui.muted_text(&format!("v{} → v{}", old_ver, new_ver))
-                ));
+        if !prebuilt.is_empty() {
+            if let Err(error) = self.install_prebuilt_selection(&InstallSelection::Named(prebuilt))
+            {
+                failures.push(format!("Prebuilt update: {error}"));
             }
         }
-
-        if !updated.is_empty() && !up_to_date.is_empty() {
-            summary_lines.push(String::new());
+        if !failures.is_empty() {
+            return Err(LlaError::Plugin(failures.join("\n")));
         }
-
-        if !up_to_date.is_empty() {
-            summary_lines.push(format!(
-                "  {} {}",
-                ui.muted_text("●"),
-                ui.muted_text(&format!("Up to date ({})", up_to_date.len()))
-            ));
-            summary_lines.push(String::new());
-            for (name, ver) in &up_to_date {
-                summary_lines.push(format!(
-                    "      {}  {}",
-                    ui.muted_text(name),
-                    ui.muted_text(&format!("v{}", ver))
-                ));
-            }
-        }
-
-        if !failed.is_empty() {
-            if !summary_lines.is_empty() {
-                summary_lines.push(String::new());
-            }
-            summary_lines.push(format!(
-                "  {} {}",
-                ui.stylize("●", ui.error_color(), true),
-                ui.stylize(
-                    &format!("Failed ({})", failed.len()),
-                    ui.error_color(),
-                    true,
-                )
-            ));
-            summary_lines.push(String::new());
-            for (name, err) in &failed {
-                summary_lines.push(format!(
-                    "      {}  {}",
-                    ui.highlight_text(name),
-                    ui.error_text(err)
-                ));
-            }
-        }
-
-        if !summary_lines.is_empty() {
-            ui.blank_line();
-            let content = summary_lines.join("\n");
-            let summary_box = BoxComponent::new(content)
-                .style(BoxStyle::Rounded)
-                .title(ui.accent_text("Update Summary"))
-                .padding(1)
-                .render();
-            ui.write_stdout(summary_box);
-        }
-
-        let has_success = !updated.is_empty() || !up_to_date.is_empty() || !prebuilt.is_empty();
-        if has_success {
-            Ok(())
-        } else if let Some(name) = plugin_name {
-            Err(LlaError::Plugin(format!("Failed to update {}", name)))
-        } else {
-            Err(LlaError::Plugin("No plugins were updated".to_string()))
-        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_checksum_manifest, CliBinaryTarget, PluginInstaller};
-    #[cfg(any(feature = "dynamic-plugins", windows))]
     use std::fs;
     use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    fn plugin_zip(root: &Path, populate: impl FnOnce(&mut ZipWriter<fs::File>)) -> PathBuf {
+        let path = root.join("plugins.zip");
+        let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+        populate(&mut zip);
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn plugin_zip_extracts_nested_files_without_overwriting_existing_files() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("extracted");
+        let manifest = b"schema_version = 3\n";
+        let component = b"\0asm\x0d\0\x01\0";
+        let archive = plugin_zip(root.path(), |zip| {
+            let options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("demo/plugin.toml", options).unwrap();
+            zip.write_all(manifest).unwrap();
+            zip.start_file("demo/demo.wasm", options).unwrap();
+            zip.write_all(component).unwrap();
+        });
+        PluginInstaller::extract_archive(&archive, &out).unwrap();
+        let path = out.join("demo/plugin.toml");
+        assert_eq!(fs::read(&path).unwrap(), manifest);
+        assert_eq!(fs::read(out.join("demo/demo.wasm")).unwrap(), component);
+
+        fs::write(&path, b"keep").unwrap();
+        assert!(PluginInstaller::extract_archive(&archive, &out).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn plugin_zip_rejects_paths_outside_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = plugin_zip(root.path(), |zip| {
+            zip.start_file("../outside.txt", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"outside").unwrap();
+        });
+        let out = root.path().join("extracted");
+        let error = PluginInstaller::extract_archive(&archive, &out).unwrap_err();
+        assert!(error.to_string().contains("Invalid plugin archive path"));
+        assert!(!root.path().join("outside.txt").exists());
+        assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn plugin_zip_rejects_symlink_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = plugin_zip(root.path(), |zip| {
+            zip.add_symlink("demo/link", "plugin.toml", SimpleFileOptions::default())
+                .unwrap();
+        });
+        let out = root.path().join("extracted");
+        let error = PluginInstaller::extract_archive(&archive, &out).unwrap_err();
+        assert!(error.to_string().contains("Unexpected symlink"));
+        assert!(fs::symlink_metadata(out.join("demo/link")).is_err());
+    }
+
+    #[cfg(feature = "dynamic-plugins")]
+    #[test]
+    fn named_prebuilt_update_keeps_other_packages_and_previous_version_on_error() {
+        use super::{ColorState, InstallSelection, PluginSource};
+        let root = tempfile::tempdir().unwrap();
+        let installer = PluginInstaller {
+            plugins_dir: root.path().join("plugins"),
+            color_state: ColorState { no_color: true },
+            selection: InstallSelection::Named(vec!["demo".into()]),
+            no_progress: true,
+        };
+        let stage = |name: &str, version: &str| {
+            let dir = root.path().join(format!("{name}-{version}"));
+            fs::create_dir(&dir).unwrap();
+            let binary = dir.join(format!("{name}.so"));
+            fs::write(&binary, version).unwrap();
+            fs::write(
+                dir.join("plugin.toml"),
+                format!(
+                    r#"schema_version = 3
+[plugin]
+id = "dev.lla.{name}"
+name = "{name}"
+runtime = "native"
+entrypoint = "{name}.so"
+version = "{version}"
+api_min = 3
+api_max = 3"#
+                ),
+            )
+            .unwrap();
+            PluginInstaller::write_package_checksums(&dir).unwrap();
+            PluginInstaller::load_prebuilt_plugin(&binary).unwrap()
+        };
+        let choices = [stage("other", "1"), stage("demo", "1")];
+        let selected = installer
+            .select_prebuilt_plugins(&choices, &installer.selection)
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        installer
+            .install_prebuilt_plugin(&selected[0], "v1", "bundle.zip", None, None)
+            .unwrap();
+        let updated = stage("demo", "2");
+        installer
+            .install_prebuilt_plugin(&updated, "v2", "bundle.zip", None, None)
+            .unwrap();
+        let store = installer.load_metadata_store().unwrap();
+        assert_eq!(store.plugins.len(), 1);
+        assert_eq!(store.plugins["demo"].version, "2");
+        assert!(
+            matches!(&store.plugins["demo"].source, PluginSource::Prebuilt{release_tag,..} if release_tag=="v2")
+        );
+        assert!(!installer.plugins_dir.join("other").exists());
+        let bad = stage("demo", "3");
+        fs::write(&bad.path, "bad archive").unwrap();
+        assert!(installer
+            .install_prebuilt_plugin(&bad, "v3", "bundle.zip", None, None)
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(installer.plugins_dir.join("demo/demo.so")).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            installer.load_metadata_store().unwrap().plugins["demo"].version,
+            "2"
+        );
+    }
 
     #[test]
     fn checksum_manifest_requires_exact_filename() {
@@ -3272,14 +3090,22 @@ mod tests {
         );
         assert_eq!(
             parse_checksum_manifest(&manifest, "lla-macos-arm64"),
-            Some(hash)
+            Some(hash.clone())
         );
         assert_eq!(
             parse_checksum_manifest(&manifest, "lla-macos-arm64.zip"),
-            Some(other)
+            Some(other.clone())
         );
         assert_eq!(parse_checksum_manifest(&manifest, "arm64"), None);
         assert_eq!(parse_checksum_manifest("nothex  lla", "lla"), None);
+        assert_eq!(
+            parse_checksum_manifest(&format!("{hash}  lla\n{other} *lla"), "lla"),
+            None
+        );
+        assert_eq!(
+            parse_checksum_manifest(&format!("other:{hash}  lla"), "lla"),
+            None
+        );
     }
 
     #[test]
@@ -3309,6 +3135,16 @@ mod tests {
         assert_eq!(windows_arm64.asset_name(), "lla-windows-arm64.exe");
         assert_eq!(netbsd.human_label(), "NetBSD (amd64)");
         assert_eq!(windows_arm64.human_label(), "Windows (arm64)");
+    }
+
+    #[test]
+    fn netbsd_plugin_install_explains_source_fallback() {
+        let error = super::HostTarget::for_platform("netbsd", "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Unsupported platform for prebuilt plugins: netbsd-x86_64"));
+        assert!(error.contains("lla install --dir"));
+        assert!(error.contains("lla install --git"));
     }
 
     #[test]

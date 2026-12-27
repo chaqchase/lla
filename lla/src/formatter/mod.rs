@@ -28,7 +28,7 @@ pub mod column_config;
 pub mod csv;
 mod default;
 mod fuzzy;
-mod git;
+pub(crate) mod git;
 mod grid;
 pub mod json;
 mod long;

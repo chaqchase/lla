@@ -2,12 +2,14 @@
 //! tables for CSV, listings for archives, image sizes and hex dumps, all in
 //! the colors of the current theme.
 
+use super::fuzzy::{Patch, Selection};
 use super::graphics::{self, Graphic, Protocol};
 use crate::theme::palette::{self, Tone};
+use crate::theme::report;
 use crate::utils::color::{colorize_date_relative, colorize_size};
 use colored::{ColoredString, Colorize};
 use crossbeam_channel::{Receiver, Sender};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -50,29 +52,104 @@ pub struct Preview {
 
 /// Builds previews on their own thread so moving through results never waits
 /// for a file to be read or highlighted. Only the newest request is served.
-pub fn spawn_worker(requests: Receiver<Request>, previews: Sender<Preview>) {
+pub fn spawn_worker(
+    requests: Receiver<Request>,
+    previews: Sender<Preview>,
+    patch: Option<Patch>,
+    selection: Option<Selection>,
+    respect_gitignore: bool,
+) {
     std::thread::spawn(move || {
-        let mut cache: VecDeque<Preview> = VecDeque::with_capacity(CACHE_SIZE);
+        let mut cache: VecDeque<(std::time::SystemTime, Preview)> =
+            VecDeque::with_capacity(CACHE_SIZE);
+        // Only this worker drains requests, so a pending item means the
+        // current render can be discarded without losing its replacement.
+        let cancelled = || !requests.is_empty();
         while let Ok(mut request) = requests.recv() {
             while let Ok(newer) = requests.try_recv() {
                 request = newer;
             }
-            let preview = match cache.iter().find(|cached| cached.request == request) {
-                Some(cached) => cached.clone(),
+            let mtime = request
+                .path
+                .symlink_metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok());
+            let preview = match cache
+                .iter()
+                .find(|(stamp, cached)| Some(*stamp) == mtime && cached.request == request)
+            {
+                Some((_, cached)) => cached.clone(),
                 None => {
-                    let preview = render(&request);
-                    if cache.len() == CACHE_SIZE {
-                        cache.pop_front();
+                    let mut preview =
+                        if let Some(get) = patch.as_ref().filter(|_| request.line.is_none()) {
+                            Preview {
+                                lines: patch_lines(&get(&request.path).0, request.height),
+                                request: request.clone(),
+                                graphic: None,
+                            }
+                        } else {
+                            let Some(preview) = render_scoped(
+                                &request,
+                                selection.as_ref(),
+                                respect_gitignore,
+                                &cancelled,
+                            ) else {
+                                continue;
+                            };
+                            preview
+                        };
+                    if cancelled() {
+                        continue;
                     }
-                    cache.push_back(preview.clone());
+                    if !crate::theme::report::enabled() {
+                        preview.graphic = None;
+                        for line in &mut preview.lines {
+                            *line = console::strip_ansi_codes(line).into_owned();
+                        }
+                    }
+                    if let Some(mtime) = mtime {
+                        if cache.len() == CACHE_SIZE {
+                            cache.pop_front();
+                        }
+                        cache.push_back((mtime, preview.clone()));
+                    }
                     preview
                 }
             };
-            if previews.send(preview).is_err() {
+            if !cancelled() && previews.send(preview).is_err() {
                 return;
             }
         }
     });
+}
+
+fn patch_lines(patch: &str, height: usize) -> Vec<String> {
+    let new_file = patch.starts_with("New file\n");
+    patch
+        .lines()
+        .take(height)
+        .enumerate()
+        .map(|(i, line)| {
+            // Apply trusted styles only after removing controls. An untracked
+            // file may itself contain lines that look like Git diff markers.
+            let clean = sanitize(line);
+            let styled = if new_file && i != 0 {
+                report::text(clean)
+            } else {
+                match clean.as_str() {
+                    "Staged" | "Working tree" | "Compared with reference" | "New file" => {
+                        report::heading(clean)
+                    }
+                    "Deleted file" | "Untracked binary file" | "Unknown Git reference" => {
+                        report::warning(clean)
+                    }
+                    _ => crate::commands::diff::patch_line(&clean),
+                }
+            };
+            styled.to_string()
+        })
+        .collect()
 }
 
 fn paint(text: &str, tone: Tone) -> ColoredString {
@@ -99,7 +176,17 @@ pub fn build(path: &Path, height: usize, width: usize) -> Vec<String> {
 }
 
 /// A header, a rule, then the content.
+#[cfg(test)]
 pub fn render(request: &Request) -> Preview {
+    render_scoped(request, None, false, &|| false).unwrap()
+}
+
+fn render_scoped(
+    request: &Request,
+    selection: Option<&Selection>,
+    respect_gitignore: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Preview> {
     let Request {
         path,
         height,
@@ -107,16 +194,18 @@ pub fn render(request: &Request) -> Preview {
         line,
     } = request;
     let (height, width) = (*height, *width);
-    let done = |lines: Vec<String>, graphic: Option<(Graphic, usize)>| Preview {
-        request: request.clone(),
-        lines,
-        graphic,
+    let done = |lines: Vec<String>, graphic: Option<(Graphic, usize)>| {
+        Some(Preview {
+            request: request.clone(),
+            lines,
+            graphic,
+        })
     };
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| sanitize(&name.to_string_lossy()))
         .unwrap_or_default();
-    let metadata = match path.metadata() {
+    let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
         Err(e) => {
             return done(
@@ -131,7 +220,9 @@ pub fn render(request: &Request) -> Preview {
     let room = height.saturating_sub(3);
 
     let body = if metadata.is_dir() {
-        folder(path, room)
+        folder(path, room, selection, respect_gitignore, cancelled)?
+    } else if !metadata.is_file() {
+        Body::message("symlink or special file · preview disabled")
     } else {
         let limit = if line.is_some() {
             MAX_BYTES_AT_LINE
@@ -139,11 +230,22 @@ pub fn render(request: &Request) -> Preview {
             MAX_BYTES
         };
         let mut head = Vec::new();
-        let read = File::open(path).and_then(|file| file.take(limit).read_to_end(&mut head));
+        let read = File::open(path).and_then(|mut file| {
+            while (head.len() as u64) < limit && !cancelled() {
+                let chunk = (limit - head.len() as u64).min(MAX_BYTES);
+                if file.by_ref().take(chunk).read_to_end(&mut head)? < chunk as usize {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        if cancelled() {
+            return None;
+        }
         match read {
             Err(e) => Body::message(format!("cannot preview: {e}")),
             Ok(_) if head.is_empty() => Body::message("empty file"),
-            Ok(_) => content(path, &head, metadata.len(), room, width, *line),
+            Ok(_) => content(path, &head, metadata.len(), room, width, *line, cancelled)?,
         }
     };
 
@@ -170,64 +272,106 @@ pub fn render(request: &Request) -> Preview {
 }
 
 /// The entries of a folder, folders first.
-fn folder(path: &Path, height: usize) -> Body {
+fn folder(
+    path: &Path,
+    height: usize,
+    selection: Option<&Selection>,
+    git: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Body> {
     let ui = palette::current();
-    let Ok(read) = std::fs::read_dir(path) else {
-        return Body::message("cannot read this folder");
-    };
-    let mut entries: Vec<(bool, String, u64)> = Vec::new();
+    // Keep just the leading rows. The sequence number preserves traversal
+    // order for names that compare equal after case folding.
+    let mut entries = BTreeMap::new();
     let mut total = 0;
-    for entry in read.flatten() {
+    for entry in ignore::WalkBuilder::new(path)
+        .hidden(false)
+        .follow_links(false)
+        .max_depth(Some(1))
+        .git_ignore(git)
+        .git_exclude(git)
+        .git_global(git)
+        .parents(git)
+        .ignore(git)
+        .require_git(false)
+        .build()
+    {
+        if cancelled() {
+            return None;
+        }
+        let Ok(entry) = entry else {
+            return Some(Body::message("cannot read this folder"));
+        };
+        if entry.depth() == 0 || git && entry.file_name() == ".git" {
+            continue;
+        }
+        let dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        if selection.is_some_and(|accept| !accept(entry.path(), dir)) {
+            continue;
+        }
         total += 1;
-        if entries.len() < MAX_FOLDER_ENTRIES {
-            let meta = entry.metadata().ok();
-            let dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
-            let size = meta.map_or(0, |meta| meta.len());
-            entries.push((dir, entry.file_name().to_string_lossy().into_owned(), size));
+        if total > MAX_FOLDER_ENTRIES {
+            break;
+        }
+        let name = sanitize(&entry.file_name().to_string_lossy());
+        let key = (!dir, name.to_lowercase(), total);
+        if entries.len() < height
+            || entries
+                .last_key_value()
+                .is_some_and(|(last, _)| key < *last)
+        {
+            entries.insert(key, (name, entry));
+            if entries.len() > height {
+                entries.pop_last();
+            }
         }
     }
-    entries.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-    });
-    let shown = height.saturating_sub(1);
-    let mut lines: Vec<String> = entries
-        .iter()
-        .take(shown)
-        .map(|(dir, name, size)| {
-            if *dir {
-                format!(
-                    "{}  {}{}",
-                    faint(&format!("{:>9}", "-")),
-                    paint(name, ui.accent),
-                    muted(std::path::MAIN_SEPARATOR_STR)
-                )
-            } else {
-                format!(
-                    "{}  {}",
-                    muted(&format!("{:>9}", crate::scan::format::size(*size))),
-                    paint(name, ui.text)
-                )
-            }
-        })
-        .collect();
-    if total > shown {
-        lines.push(faint(&format!("… {} more", total - shown.min(total))));
+    let capped = total > MAX_FOLDER_ENTRIES;
+    let mut lines = Vec::new();
+    if total > height && height > 0 {
+        entries.pop_last(); // reserve the last line for the omitted count
+    }
+    for ((file, _, _), (name, entry)) in entries {
+        if cancelled() {
+            return None;
+        }
+        if file {
+            // Ignore and selection rules have already run. Only fetch metadata
+            // for a file that will actually appear in the preview.
+            let size = entry.metadata().map_or(0, |m| m.len());
+            lines.push(format!(
+                "{}  {}",
+                muted(&format!("{:>9}", crate::scan::format::size(size))),
+                paint(&name, ui.text)
+            ));
+        } else {
+            lines.push(format!(
+                "{}  {}{}",
+                faint(&format!("{:>9}", "-")),
+                paint(&name, ui.accent),
+                muted(std::path::MAIN_SEPARATOR_STR)
+            ));
+        }
+    }
+    if total > lines.len() && height > 0 {
+        let omitted = total - lines.len();
+        let qualifier = if capped { "at least " } else { "" };
+        lines.push(faint(&format!("… {qualifier}{omitted} more")));
     }
     if total == 0 {
         lines.push(muted("empty folder"));
     }
-    let count = if total > MAX_FOLDER_ENTRIES {
+    let count = if capped {
         format!("{}+", crate::scan::format::count(MAX_FOLDER_ENTRIES as u64))
     } else {
         crate::scan::format::count(total as u64)
     };
     let items = if total == 1 { "item" } else { "items" };
-    Body {
+    Some(Body {
         kind: Some(format!("folder · {count} {items}")),
         lines,
         graphic: None,
-    }
+    })
 }
 
 struct Body {
@@ -260,7 +404,8 @@ fn content(
     height: usize,
     width: usize,
     line: Option<u32>,
-) -> Body {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Body> {
     let ext = extension(path);
     let name = path
         .file_name()
@@ -268,28 +413,28 @@ fn content(
         .unwrap_or_default();
 
     if let Some((format, w, h)) = image_size(head) {
-        return image(path, format, w, h, height, width);
+        return Some(image(path, format, w, h, height, width));
     }
     if ext == "zip" || ext == "jar" || ext == "whl" || head.starts_with(b"PK\x03\x04") {
         if let Some(body) = zip_listing(path, height) {
-            return body;
+            return Some(body);
         }
     }
     let gzip = head.starts_with(&[0x1f, 0x8b]);
     if name.ends_with(".tar.gz") || ext == "tgz" || (gzip && name.ends_with(".tar")) {
         if let Some(body) = tar_listing(path, true, height) {
-            return body;
+            return Some(body);
         }
     }
     if ext == "tar" {
         if let Some(body) = tar_listing(path, false, height) {
-            return body;
+            return Some(body);
         }
     }
 
     let sniff = &head[..head.len().min(BINARY_SNIFF_BYTES)];
     if sniff.contains(&0) || std::str::from_utf8(sniff).is_err() && !mostly_text(sniff) {
-        return binary(head, height, width);
+        return Some(binary(head, height, width));
     }
 
     let text = String::from_utf8_lossy(head);
@@ -298,17 +443,17 @@ fn content(
         "csv" | "tsv" => {
             let delimiter = if ext == "tsv" { b'\t' } else { b',' };
             if let Some(body) = table(&text, delimiter, height) {
-                return body;
+                return Some(body);
             }
         }
         "json" if !truncated => {
             if let Some(pretty) = pretty_json(&text) {
-                return code(path, &pretty, "JSON", false, height, None);
+                return code(path, &pretty, "JSON", false, height, None, cancelled);
             }
         }
         _ => {}
     }
-    code(path, &text, "", truncated, height, line)
+    code(path, &text, "", truncated, height, line, cancelled)
 }
 
 /// Invalid UTF-8 can still be text in another encoding; only call it binary
@@ -468,9 +613,13 @@ fn zip_listing(path: &Path, height: usize) -> Option<Body> {
     let mut rows = Vec::new();
     for index in 0..total {
         let entry = archive.by_index_raw(index).ok()?;
-        unpacked += entry.size();
+        unpacked = unpacked.saturating_add(entry.size());
         if rows.len() < height.saturating_sub(1) {
-            rows.push((entry.name().to_string(), entry.size(), entry.is_dir()));
+            rows.push((
+                entry.name().ok()?.into_owned(),
+                entry.size(),
+                entry.is_dir(),
+            ));
         }
     }
     let more = (total > rows.len()).then(|| format!("… {} more", total - rows.len()));
@@ -600,7 +749,7 @@ fn pretty_json(text: &str) -> Option<String> {
 /// Expands tabs and drops control characters so file content cannot send
 /// escape sequences to the terminal.
 pub fn sanitize(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
+    let mut out = String::with_capacity(line.len().min(MAX_LINE_CHARS));
     for c in line.chars().take(MAX_LINE_CHARS) {
         match c {
             '\t' => out.push_str("    "),
@@ -643,7 +792,7 @@ pub fn warm_up() {
 fn find_syntax(path: &Path, first_line: &str) -> (&'static SyntaxSet, &'static SyntaxReference) {
     let name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| sanitize(&name.to_string_lossy()))
         .unwrap_or_default();
     let ext = extension(path);
     let alias = match ext.as_str() {
@@ -764,6 +913,43 @@ fn decode(color: SynColor) -> Tone {
     }
 }
 
+/// Search and finder previews use the same mapping of syntax scopes to the active theme.
+pub(crate) fn search_line(path: &Path, line: &str) -> String {
+    if !report::enabled() {
+        return line.to_owned();
+    }
+    let (set, syntax) = find_syntax(path, line);
+    if syntax.name == "Plain Text" {
+        return report::text(line).to_string();
+    }
+    let mut highlighter = HighlightLines::new(syntax, highlight_theme());
+    paint_code_line(&mut highlighter, set, line)
+}
+
+fn paint_code_line(highlighter: &mut HighlightLines<'_>, set: &SyntaxSet, clean: &str) -> String {
+    let with_newline = format!("{clean}\n");
+    match highlighter.highlight_line(&with_newline, set) {
+        Ok(ranges) => ranges
+            .into_iter()
+            .map(|(style, piece)| {
+                let piece = piece.trim_end_matches('\n');
+                let mut out = paint(piece, decode(style.foreground));
+                if style.font_style.contains(FontStyle::BOLD) {
+                    out = out.bold();
+                }
+                if style.font_style.contains(FontStyle::ITALIC) {
+                    out = out.italic();
+                }
+                if style.font_style.contains(FontStyle::UNDERLINE) {
+                    out = out.underline();
+                }
+                out.to_string()
+            })
+            .collect(),
+        Err(_) => clean.to_owned(),
+    }
+}
+
 /// `truncated` when only the start of the file was read, so the line count
 /// would be wrong.
 fn code(
@@ -773,7 +959,11 @@ fn code(
     truncated: bool,
     height: usize,
     focus: Option<u32>,
-) -> Body {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Body> {
+    if cancelled() {
+        return None;
+    }
     let first_line = text.lines().next().unwrap_or("");
     let (set, syntax) = find_syntax(path, first_line);
     let plain = syntax.name == "Plain Text";
@@ -781,16 +971,17 @@ fn code(
 
     // With a focus line, show it a third of the way down.
     let first = focus.map_or(0, |line| (line as usize).saturating_sub(1 + height / 3));
-    let lead_in = first.min(MAX_LEAD_IN_LINES);
-    let mut all = text.lines().skip(first - lead_in);
-    if !plain {
-        // Run the lines above the window through the highlighter so strings
-        // and comments that started earlier are colored right.
-        for line in all.by_ref().take(lead_in) {
+    let mut all = text.lines();
+    for (index, line) in all.by_ref().take(first).enumerate() {
+        // A distant match can require skipping millions of short lines.
+        // Poll periodically while skipping and before every highlight.
+        let highlight = !plain && index >= first.saturating_sub(MAX_LEAD_IN_LINES);
+        if (highlight || index.is_multiple_of(256)) && cancelled() {
+            return None;
+        }
+        if highlight {
             let _ = highlighter.highlight_line(&format!("{}\n", sanitize(line)), set);
         }
-    } else {
-        all.by_ref().take(lead_in).for_each(drop);
     }
     let lines: Vec<&str> = all.take(height).collect();
     let gutter = (first + lines.len()).max(1).to_string().len();
@@ -800,6 +991,9 @@ fn code(
         .iter()
         .enumerate()
         .map(|(index, line)| {
+            if cancelled() {
+                return None;
+            }
             let number = first + index + 1;
             let focused = focus == Some(number as u32);
             let number = if focused {
@@ -813,31 +1007,11 @@ fn code(
             let body = if plain {
                 paint(&clean, ui.text).to_string()
             } else {
-                let with_newline = format!("{clean}\n");
-                match highlighter.highlight_line(&with_newline, set) {
-                    Ok(ranges) => ranges
-                        .into_iter()
-                        .map(|(style, piece)| {
-                            let piece = piece.trim_end_matches('\n');
-                            let mut out = paint(piece, decode(style.foreground));
-                            if style.font_style.contains(FontStyle::BOLD) {
-                                out = out.bold();
-                            }
-                            if style.font_style.contains(FontStyle::ITALIC) {
-                                out = out.italic();
-                            }
-                            if style.font_style.contains(FontStyle::UNDERLINE) {
-                                out = out.underline();
-                            }
-                            out.to_string()
-                        })
-                        .collect(),
-                    Err(_) => clean,
-                }
+                paint_code_line(&mut highlighter, set, &clean)
             };
-            format!("{number}{body}")
+            Some(format!("{number}{body}"))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
 
     let label = if !kind.is_empty() {
         kind.to_string()
@@ -849,14 +1023,18 @@ fn code(
     let kind = if truncated {
         label
     } else {
-        let total = text.lines().count() as u64;
-        format!("{label} · {} lines", crate::scan::format::count(total))
+        let total = memchr::memchr_iter(b'\n', text.as_bytes()).count()
+            + usize::from(!text.is_empty() && !text.ends_with('\n'));
+        format!(
+            "{label} · {} lines",
+            crate::scan::format::count(total as u64)
+        )
     };
-    Body {
+    Some(Body {
         kind: Some(kind),
         lines: rendered,
         graphic: None,
-    }
+    })
 }
 
 /// What a binary file most likely is, from its first bytes.
@@ -1087,5 +1265,96 @@ mod tests {
     #[test]
     fn file_content_cannot_reach_the_terminal() {
         assert_eq!(sanitize("a\x1b[31mb\tc"), "a[31mb    c");
+    }
+
+    #[test]
+    fn folder_preview_applies_the_same_filter_and_git_policy() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["visible", "hidden", "git-hidden"] {
+            std::fs::write(d.path().join(name), "").unwrap();
+        }
+        std::fs::write(d.path().join(".gitignore"), "git-hidden\n").unwrap();
+        let accept: Selection = std::sync::Arc::new(|p, _| !p.ends_with("hidden"));
+        let rendered = folder(d.path(), 12, Some(&accept), true, &|| false)
+            .unwrap()
+            .lines
+            .join("\n");
+        assert!(rendered.contains("visible"));
+        assert!(!rendered.contains("hidden"));
+    }
+
+    #[test]
+    fn folder_keeps_sorted_visible_rows_and_counts_only_selected_entries() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("z-dir")).unwrap();
+        for name in ["Zulu", "beta", "Alpha", "excluded"] {
+            std::fs::write(d.path().join(name), "hello").unwrap();
+        }
+        let accept: Selection = std::sync::Arc::new(|path, _| !path.ends_with("excluded"));
+        let preview = |height| folder(d.path(), height, Some(&accept), false, &|| false).unwrap();
+        let limited = preview(3);
+        assert_eq!(limited.kind.as_deref(), Some("folder · 4 items"));
+        let lines = strip(&limited.lines);
+        assert!(lines[0].contains("z-dir"));
+        assert!(lines[1].ends_with("Alpha"));
+        assert_eq!(lines[2], "… 2 more");
+        let all = strip(&preview(4).lines);
+        assert_eq!(all.len(), 4);
+        assert!(all[2].ends_with("beta"));
+        assert!(all[3].ends_with("Zulu"));
+    }
+
+    #[test]
+    fn newer_request_cancels_folder_walk_without_publishing_partial_results() {
+        use crossbeam_channel::{bounded, unbounded};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let d = tempfile::tempdir().unwrap();
+        for name in ["one", "two", "three"] {
+            std::fs::write(d.path().join(name), "").unwrap();
+        }
+        let (send, requests) = unbounded();
+        let (previews, receive) = unbounded();
+        let (entered, started) = bounded(1);
+        let (resume, wait) = bounded(1);
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&visits);
+        let accept: Selection = Arc::new(move |_, _| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+            true
+        });
+        spawn_worker(requests, previews, None, Some(accept), false);
+        let mut request = Request {
+            path: d.path().to_path_buf(),
+            height: 10,
+            width: 60,
+            line: None,
+        };
+        send.send(request.clone()).unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        request.path.push("one");
+        send.send(request.clone()).unwrap();
+        resume.send(()).unwrap();
+        let preview = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(preview.request, request);
+        assert_eq!(visits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn text_preview_can_stop_during_highlight_lead_in() {
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        };
+        let text = "fn example() {}\n".repeat(100);
+        let body = code(Path::new("a.rs"), &text, "", false, 8, Some(90), &cancelled);
+        assert!(body.is_none());
+        assert_eq!(checks.get(), 4);
     }
 }

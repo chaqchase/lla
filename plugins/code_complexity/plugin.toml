@@ -3,7 +3,7 @@ schema_version = 3
 [plugin]
 id = "dev.lla.code-complexity"
 name = "code_complexity"
-version = "0.9.3"
+version = "0.9.4"
 api_min = 3
 api_max = 3
 runtime = "native"
@@ -22,6 +22,13 @@ filesystem = ["read:selection"]
 [[fields]]
 name = "complexity_metrics"
 type = "string"
+filterable = true
+
+[[fields]]
+name = "cyclomatic_complexity"
+type = "integer"
+description = "Estimated branch and loop count for a supported source file"
+sortable = true
 filterable = true
 
 [[actions]]

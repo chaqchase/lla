@@ -5,9 +5,9 @@ use crate::config::DEFAULT_LONG_DATE_FORMAT;
 use crate::error::Result;
 use crate::plugin::PluginManager;
 use crate::utils::color::*;
+use crate::utils::dates::{date_pattern, local_time};
 use crate::utils::{fs_metadata, hyperlink};
-use chrono::format::{Item, StrftimeItems};
-use chrono::{DateTime, Local};
+
 use lla_plugin_interface::proto::{DecoratedEntry, EntryMetadata};
 #[cfg(unix)]
 use once_cell::sync::Lazy;
@@ -32,7 +32,7 @@ pub struct LongFormatter {
     pub permission_format: String,
     pub hide_group: bool,
     pub relative_dates: bool,
-    date_format_items: Vec<Item<'static>>,
+    date_format: String,
     columns: Vec<ColumnKey>,
     has_plugins_column: bool,
 }
@@ -46,7 +46,8 @@ impl LongFormatter {
         date_format: String,
         columns: Vec<ColumnKey>,
     ) -> Self {
-        let date_format_items = compile_date_format(&date_format);
+        let date_format =
+            date_pattern(&date_format).unwrap_or_else(|| DEFAULT_LONG_DATE_FORMAT.into());
         let filtered_columns: Vec<ColumnKey> = columns
             .into_iter()
             .filter(|column| !(hide_group && column.is_group()))
@@ -64,7 +65,7 @@ impl LongFormatter {
             permission_format,
             hide_group,
             relative_dates,
-            date_format_items,
+            date_format,
             columns: final_columns,
             has_plugins_column,
         }
@@ -83,49 +84,65 @@ impl FileFormatter for LongFormatter {
         }
         plugin_manager.prepare_format_fields(files, "long");
 
-        let mut widths = vec![0usize; self.columns.len()];
-        let mut rendered_rows: Vec<Vec<String>> = Vec::with_capacity(files.len());
+        let count = self.columns.len();
+        let mut widths = vec![0usize; count];
+        // Keep one copy of each run of identical cells, including its measured
+        // width. Only reuse values within this listing and the same column.
+        let mut cells = Vec::with_capacity(files.len());
+        let mut rows = Vec::with_capacity(files.len() * count);
+        let mut previous = None;
+        let missing_metadata = EntryMetadata::default();
 
         for entry in files {
-            let metadata = entry.metadata.as_ref().cloned().unwrap_or_default();
+            let metadata = entry.metadata.as_ref().unwrap_or(&missing_metadata);
             let plugin_text = plugin_manager.format_fields(entry, "long").join(" ");
-            let mut row = Vec::with_capacity(self.columns.len());
             for (idx, column) in self.columns.iter().enumerate() {
-                let value = self.render_column(entry, &metadata, column, &plugin_text);
-                let width = visible_width(&value);
-                if width > widths[idx] {
-                    widths[idx] = width;
+                if previous.is_some_and(|prev| self.same_value(column, prev, metadata)) {
+                    rows.push(rows[rows.len() - count]);
+                    continue;
                 }
-                row.push(value);
+                let value = self.render_column(entry, metadata, column, &plugin_text);
+                // A trailing left-aligned name or path never needs padding.
+                let width = if idx + 1 == count && !column.align_right() {
+                    0
+                } else {
+                    visible_width(&value)
+                };
+                widths[idx] = widths[idx].max(width);
+                rows.push(cells.len());
+                cells.push((value, width));
             }
-            rendered_rows.push(row);
+            previous = Some(metadata);
         }
 
         let mut output = String::new();
-        for row in rendered_rows {
-            let mut segments = Vec::with_capacity(row.len());
-            for (idx, value) in row.into_iter().enumerate() {
-                let segment = if self.columns[idx].align_right() {
-                    pad_left(&value, widths[idx])
-                } else {
-                    pad_right(&value, widths[idx])
-                };
-                segments.push(segment);
-            }
-            if !segments.is_empty() {
-                output.push_str(segments.join(" ").trim_end());
-            }
-            output.push('\n');
+        for row in rows.chunks_exact(count) {
+            append_row(
+                &mut output,
+                &self.columns,
+                &widths,
+                row.iter().map(|&i| &cells[i]),
+            );
         }
-
-        if output.ends_with('\n') {
-            output.pop();
-        }
+        output.pop(); // final newline
         Ok(output)
     }
 }
 
 impl LongFormatter {
+    fn same_value(&self, column: &ColumnKey, a: &EntryMetadata, b: &EntryMetadata) -> bool {
+        match column {
+            ColumnKey::Permissions => a.permissions == b.permissions && a.has_acl == b.has_acl,
+            ColumnKey::User => a.uid == b.uid,
+            ColumnKey::Group => a.gid == b.gid,
+            ColumnKey::Size => a.size == b.size,
+            ColumnKey::Modified if !self.relative_dates => a.modified == b.modified,
+            ColumnKey::Created if !self.relative_dates => a.created == b.created,
+            ColumnKey::Accessed if !self.relative_dates => a.accessed == b.accessed,
+            _ => false,
+        }
+    }
+
     fn render_column(
         &self,
         entry: &DecoratedEntry,
@@ -186,7 +203,7 @@ impl LongFormatter {
             if metadata.is_symlink && !entry.custom_fields.contains_key("hide_symlink_target") {
                 if let Some(target) = entry.custom_fields.get("symlink_target") {
                     if entry.custom_fields.contains_key("invalid_symlink") {
-                        let broken_target = console::style(target).red().bold();
+                        let broken_target = crate::theme::report::danger(target);
                         format!("{} -> {} (broken)", base_name, broken_target)
                     } else {
                         let target_path = Path::new(target);
@@ -202,7 +219,7 @@ impl LongFormatter {
                         format!("{} -> {}", base_name, target_label)
                     }
                 } else if entry.custom_fields.contains_key("invalid_symlink") {
-                    let broken_indicator = console::style("(broken link)").red().bold();
+                    let broken_indicator = crate::theme::report::danger("(broken link)");
                     format!("{} -> {}", base_name, broken_indicator)
                 } else {
                     base_name
@@ -222,32 +239,24 @@ impl LongFormatter {
         if seconds == 0 {
             return "-".to_string();
         }
-        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         if self.relative_dates {
+            let Some(time) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+            else {
+                return "-".into();
+            };
             colorize_date_relative(&time).to_string()
         } else {
-            let datetime: DateTime<Local> = time.into();
-            let formatted = datetime
-                .format_with_items(self.date_format_items.iter())
-                .to_string();
+            let formatted = local_time(seconds)
+                .and_then(|dt| jiff::fmt::strtime::format(&self.date_format, &dt).ok())
+                .unwrap_or_else(|| "-".into());
             colorize_date_text(formatted).to_string()
         }
     }
 
     #[cfg(test)]
     fn set_date_format(&mut self, format: &str) {
-        self.date_format_items = compile_date_format(format);
+        self.date_format = date_pattern(format).unwrap();
     }
-}
-
-fn compile_date_format(format: &str) -> Vec<Item<'static>> {
-    StrftimeItems::new(format)
-        .parse_to_owned()
-        .unwrap_or_else(|_| {
-            StrftimeItems::new(DEFAULT_LONG_DATE_FORMAT)
-                .parse_to_owned()
-                .expect("default date format must be valid")
-        })
 }
 
 impl Default for LongFormatter {
@@ -312,33 +321,41 @@ fn lookup_group(_gid: u32) -> String {
 }
 
 fn visible_width(value: &str) -> usize {
+    if !value.chars().any(char::is_control) {
+        return value.width();
+    }
     let stripped = strip_ansi_escapes::strip(value).unwrap_or_default();
-    let plain = String::from_utf8_lossy(&stripped);
-    plain.width()
+    String::from_utf8_lossy(&stripped).width()
 }
 
-fn pad_left(value: &str, width: usize) -> String {
-    let visible = visible_width(value);
-    if visible >= width {
-        value.to_string()
-    } else {
-        format!("{}{}", " ".repeat(width - visible), value)
+// Write directly from the stored cells so alignment never strips ANSI or clones text.
+fn append_row<'a>(
+    output: &mut String,
+    columns: &[ColumnKey],
+    widths: &[usize],
+    row: impl IntoIterator<Item = &'a (String, usize)>,
+) {
+    let start = output.len();
+    for (idx, (value, width)) in row.into_iter().enumerate() {
+        if idx != 0 {
+            output.push(' ');
+        }
+        let padding = std::iter::repeat_n(' ', widths[idx] - width);
+        if columns[idx].align_right() {
+            output.extend(padding);
+            output.push_str(value);
+        } else {
+            output.push_str(value);
+            output.extend(padding);
+        }
     }
-}
-
-fn pad_right(value: &str, width: usize) -> String {
-    let visible = visible_width(value);
-    if visible >= width {
-        value.to_string()
-    } else {
-        format!("{}{}", value, " ".repeat(width - visible))
-    }
+    output.truncate(start + output[start..].trim_end().len());
+    output.push('\n');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Local};
 
     fn plain(value: &str) -> String {
         let stripped = strip_ansi_escapes::strip(value).unwrap_or_default();
@@ -347,8 +364,85 @@ mod tests {
 
     fn expected(seconds: u64, format: &str) -> String {
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        let datetime: DateTime<Local> = time.into();
-        datetime.format(format).to_string()
+        jiff::ZonedDateTime::try_from(time)
+            .unwrap()
+            .strftime(format)
+            .to_string()
+    }
+
+    #[test]
+    fn alignment_preserves_colored_wide_text_and_empty_rows() {
+        let name = "\x1b[31m界\x1b[0m";
+        let number = "\x1b[32m1\x1b[0m";
+        let mut output = String::new();
+        let columns = [ColumnKey::Name, ColumnKey::Size, ColumnKey::Path];
+        let widths = [4, 3, 4];
+        let row = [
+            (name.into(), visible_width(name)),
+            (number.into(), visible_width(number)),
+            ("a".into(), visible_width("a")),
+        ];
+        append_row(&mut output, &columns, &widths, &row);
+        append_row(
+            &mut output,
+            &columns,
+            &widths,
+            &[("".into(), 0), ("".into(), 0), ("".into(), 0)],
+        );
+        assert_eq!(output, format!("{name}     {number} a\n\n"));
+    }
+
+    #[test]
+    fn repeated_metadata_preserves_acl_names_custom_fields_and_numeric_alignment() {
+        let formatter = LongFormatter {
+            columns: vec![
+                ColumnKey::Permissions,
+                ColumnKey::Name,
+                ColumnKey::CustomField("note".into()),
+                ColumnKey::Size,
+            ],
+            ..Default::default()
+        };
+        let entry = |path: &str, note: &str, size, has_acl| DecoratedEntry {
+            path: path.into(),
+            metadata: Some(EntryMetadata {
+                permissions: 0o100644,
+                size,
+                has_acl,
+                ..Default::default()
+            }),
+            custom_fields: [("note".into(), note.into())].into(),
+            ..Default::default()
+        };
+        let files = [
+            entry("a", "x", 2, false),
+            entry("界", "y", 2, false),
+            entry("c", "z", 2, true),
+            entry("d", "w", 123, false),
+        ];
+        let mut manager = PluginManager::new(crate::config::Config::default());
+        let output = formatter.format_files(&files, &mut manager, None).unwrap();
+        assert_eq!(
+            plain(&output),
+            "-rw-r--r--  a  x   2B\n-rw-r--r--  界 y   2B\n-rw-r--r--+ c  z   2B\n-rw-r--r--  d  w 123B"
+        );
+    }
+
+    #[test]
+    fn reuse_is_specific_to_the_column_and_absolute_dates() {
+        let mut formatter = LongFormatter::default();
+        let a = EntryMetadata::default();
+        let b = EntryMetadata {
+            modified: 10,
+            uid: 42,
+            ..Default::default()
+        };
+        assert!(formatter.same_value(&ColumnKey::Group, &a, &b));
+        assert!(!formatter.same_value(&ColumnKey::User, &a, &b));
+        assert!(!formatter.same_value(&ColumnKey::Modified, &a, &b));
+        assert!(formatter.same_value(&ColumnKey::Modified, &b, &b));
+        formatter.relative_dates = true;
+        assert!(!formatter.same_value(&ColumnKey::Modified, &b, &b));
     }
 
     #[test]

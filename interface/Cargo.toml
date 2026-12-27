@@ -15,8 +15,8 @@ prost.workspace = true
 toml.workspace = true
 
 [build-dependencies]
-prost-build.workspace = true
-protoc-bin-vendored = "3"
+prost-build = { workspace = true, optional = true }
+protoc-bin-vendored = { version = "3", optional = true }
 
 [features]
-regenerate-protobuf = []
+regenerate-protobuf = ["dep:prost-build", "dep:protoc-bin-vendored"]
