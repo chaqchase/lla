@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-27
+
 ### Added
 
 - Opt into preview builds with `lla upgrade --channel preview` or either installer. Return with `lla upgrade --channel stable`. Preview builds use their own prebuilt plugin bundles.
