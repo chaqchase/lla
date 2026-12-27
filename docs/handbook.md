@@ -1927,7 +1927,7 @@ Start **Release** on that branch with the exact `release_tag` and `preview_sha`.
 The preview tag is created only after all required checks pass.
 
 Stable versions such as `0.9.4` promote the notes to a dated section. A separately
-approved preview such as `0.9.4-preview.2` preserves those notes for stable and
+approved preview such as `0.9.4-preview.3` preserves those notes for stable and
 publishes a GitHub prerelease with 24 assets. It leaves Latest unchanged and
 skips the registry and Linux packages. Stable releases have 36 assets.
 

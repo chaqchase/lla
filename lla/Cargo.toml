@@ -12,7 +12,7 @@ exclude = ["docs"]
 
 [features]
 default = ["dynamic-plugins"]
-dynamic-plugins = ["dep:libloading"]
+dynamic-plugins = ["dep:libloading", "dep:object"]
 wasm-plugins = [
   "dynamic-plugins",
   "dep:arboard",
@@ -42,8 +42,8 @@ semver = "1"
 walkdir.workspace = true
 tempfile.workspace = true
 parking_lot.workspace = true
-lla_plugin_interface = { version = "0.9.4-preview.2", path = "../interface" }
-lla_plugin_utils = { version = "0.9.4-preview.2", path = "../utils" }
+lla_plugin_interface = { version = "0.9.4-preview.3", path = "../interface" }
+lla_plugin_utils = { version = "0.9.4-preview.3", path = "../utils" }
 once_cell.workspace = true
 dashmap.workspace = true
 unicode-width.workspace = true
@@ -73,7 +73,7 @@ libc = "0.2"
 ureq.workspace = true
 sha2.workspace = true
 similar = "2"
-object = { version = "0.39", default-features = false, features = ["std", "read"] }
+object = { version = "0.39", optional = true, default-features = false, features = ["std", "read"] }
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 trash = "5.4.2"
 notify = { version = "8", default-features = false, features = ["macos_kqueue"] }

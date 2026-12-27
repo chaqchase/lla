@@ -84,28 +84,45 @@ impl FileFormatter for LongFormatter {
         }
         plugin_manager.prepare_format_fields(files, "long");
 
-        let mut widths = vec![0usize; self.columns.len()];
-        let mut rendered_rows = Vec::with_capacity(files.len());
+        let count = self.columns.len();
+        let mut widths = vec![0usize; count];
+        // Keep one copy of each run of identical cells, including its measured
+        // width. Only reuse values within this listing and the same column.
+        let mut cells = Vec::with_capacity(files.len());
+        let mut rows = Vec::with_capacity(files.len() * count);
+        let mut previous = None;
         let missing_metadata = EntryMetadata::default();
 
         for entry in files {
             let metadata = entry.metadata.as_ref().unwrap_or(&missing_metadata);
             let plugin_text = plugin_manager.format_fields(entry, "long").join(" ");
-            let mut row = Vec::with_capacity(self.columns.len());
             for (idx, column) in self.columns.iter().enumerate() {
-                let value = self.render_column(entry, metadata, column, &plugin_text);
-                let width = visible_width(&value);
-                if width > widths[idx] {
-                    widths[idx] = width;
+                if previous.is_some_and(|prev| self.same_value(column, prev, metadata)) {
+                    rows.push(rows[rows.len() - count]);
+                    continue;
                 }
-                row.push((value, width));
+                let value = self.render_column(entry, metadata, column, &plugin_text);
+                // A trailing left-aligned name or path never needs padding.
+                let width = if idx + 1 == count && !column.align_right() {
+                    0
+                } else {
+                    visible_width(&value)
+                };
+                widths[idx] = widths[idx].max(width);
+                rows.push(cells.len());
+                cells.push((value, width));
             }
-            rendered_rows.push(row);
+            previous = Some(metadata);
         }
 
         let mut output = String::new();
-        for row in rendered_rows {
-            append_row(&mut output, &self.columns, &widths, &row);
+        for row in rows.chunks_exact(count) {
+            append_row(
+                &mut output,
+                &self.columns,
+                &widths,
+                row.iter().map(|&i| &cells[i]),
+            );
         }
         output.pop(); // final newline
         Ok(output)
@@ -113,6 +130,19 @@ impl FileFormatter for LongFormatter {
 }
 
 impl LongFormatter {
+    fn same_value(&self, column: &ColumnKey, a: &EntryMetadata, b: &EntryMetadata) -> bool {
+        match column {
+            ColumnKey::Permissions => a.permissions == b.permissions && a.has_acl == b.has_acl,
+            ColumnKey::User => a.uid == b.uid,
+            ColumnKey::Group => a.gid == b.gid,
+            ColumnKey::Size => a.size == b.size,
+            ColumnKey::Modified if !self.relative_dates => a.modified == b.modified,
+            ColumnKey::Created if !self.relative_dates => a.created == b.created,
+            ColumnKey::Accessed if !self.relative_dates => a.accessed == b.accessed,
+            _ => false,
+        }
+    }
+
     fn render_column(
         &self,
         entry: &DecoratedEntry,
@@ -298,16 +328,15 @@ fn visible_width(value: &str) -> usize {
     String::from_utf8_lossy(&stripped).width()
 }
 
-// Each cell was already measured while finding the column maxima. Write
-// straight into the output so alignment never strips ANSI or clones text again.
-fn append_row(
+// Write directly from the stored cells so alignment never strips ANSI or clones text.
+fn append_row<'a>(
     output: &mut String,
     columns: &[ColumnKey],
     widths: &[usize],
-    row: &[(String, usize)],
+    row: impl IntoIterator<Item = &'a (String, usize)>,
 ) {
     let start = output.len();
-    for (idx, (value, width)) in row.iter().enumerate() {
+    for (idx, (value, width)) in row.into_iter().enumerate() {
         if idx != 0 {
             output.push(' ');
         }
@@ -361,6 +390,59 @@ mod tests {
             &[("".into(), 0), ("".into(), 0), ("".into(), 0)],
         );
         assert_eq!(output, format!("{name}     {number} a\n\n"));
+    }
+
+    #[test]
+    fn repeated_metadata_preserves_acl_names_custom_fields_and_numeric_alignment() {
+        let formatter = LongFormatter {
+            columns: vec![
+                ColumnKey::Permissions,
+                ColumnKey::Name,
+                ColumnKey::CustomField("note".into()),
+                ColumnKey::Size,
+            ],
+            ..Default::default()
+        };
+        let entry = |path: &str, note: &str, size, has_acl| DecoratedEntry {
+            path: path.into(),
+            metadata: Some(EntryMetadata {
+                permissions: 0o100644,
+                size,
+                has_acl,
+                ..Default::default()
+            }),
+            custom_fields: [("note".into(), note.into())].into(),
+            ..Default::default()
+        };
+        let files = [
+            entry("a", "x", 2, false),
+            entry("界", "y", 2, false),
+            entry("c", "z", 2, true),
+            entry("d", "w", 123, false),
+        ];
+        let mut manager = PluginManager::new(crate::config::Config::default());
+        let output = formatter.format_files(&files, &mut manager, None).unwrap();
+        assert_eq!(
+            plain(&output),
+            "-rw-r--r--  a  x   2B\n-rw-r--r--  界 y   2B\n-rw-r--r--+ c  z   2B\n-rw-r--r--  d  w 123B"
+        );
+    }
+
+    #[test]
+    fn reuse_is_specific_to_the_column_and_absolute_dates() {
+        let mut formatter = LongFormatter::default();
+        let a = EntryMetadata::default();
+        let b = EntryMetadata {
+            modified: 10,
+            uid: 42,
+            ..Default::default()
+        };
+        assert!(formatter.same_value(&ColumnKey::Group, &a, &b));
+        assert!(!formatter.same_value(&ColumnKey::User, &a, &b));
+        assert!(!formatter.same_value(&ColumnKey::Modified, &a, &b));
+        assert!(formatter.same_value(&ColumnKey::Modified, &b, &b));
+        formatter.relative_dates = true;
+        assert!(!formatter.same_value(&ColumnKey::Modified, &b, &b));
     }
 
     #[test]

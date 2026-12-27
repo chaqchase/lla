@@ -25,7 +25,7 @@ Use a reviewed PR for a stable release. A preview requires its own isolated bran
 | Channel | Prepare Release input | GitHub assets | Distribution |
 | --- | --- | --- | --- |
 | Stable | `0.9.4` | 36 | Latest, five crates and 12 Linux packages |
-| Preview | `0.9.4-preview.2` | 24 | Opt-in GitHub prerelease only |
+| Preview | `0.9.4-preview.3` | 24 | Opt-in GitHub prerelease only |
 
 Both inputs also accept the leading `v`. Use three numeric version parts without leading zeroes. Preview numbers start at 1 and increase numerically. Other suffixes, leading zeroes and build metadata are rejected. Check the existing release inventory before choosing a number. A published stable version supersedes previews for that version or earlier. A newer published preview also blocks a stale preview.
 
